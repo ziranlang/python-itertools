@@ -1,4 +1,5 @@
 #include "py_common.h"
+#include <zx.h>
 
 /* Lazy iterator constructor helpers + finite combinators in portable C99. */
 
@@ -71,7 +72,7 @@ static zx_value it_repeat(zx_value ctx, zx_value args) {
   zx_value val = py_require_arg(args, n, 0, kw, "object");
   zx_value times_v = py_arg(args, n, 1, kw, "times", zxv_null());
   int times = py_absent(times_v) ? -1 : (int)zxv_as_number(times_v);
-  if (times < -1) {
+  if (!py_absent(times_v) && times < 0) {
     times = 0;
   }
   return make_lazy_iter(repeat_next,
@@ -476,7 +477,67 @@ static zx_value it_groupby(zx_value ctx, zx_value args) {
   return out;
 }
 
+/* Each reader owns its position. Drop the consumed prefix as soon as the
+ * slowest reader advances, so unbounded sources need only the lag in memory. */
+static Value tee_next(Value reader, Value args) {
+  (void)args;
+  Value shared = zx_get(reader, "shared"), source = zx_get(shared, "source"),
+        queue = zx_get(shared, "queue"), positions = zx_get(shared, "positions");
+  int id = (int)zx_number(zx_get(reader, "id"));
+  double first = zx_number(zx_get(shared, "base"));
+  double pos = zx_number(zx_get(positions, id));
+  if (pos >= first + zx_length(queue)) {
+    Value item;
+    if (zx_truth(zx_get(shared, "lazy"))) {
+      Value next = zx_method(source, "next");
+      if (zx_truth(zx_get(next, "done"))) {
+        return next;
+      }
+      item = zx_get(next, "value");
+    } else {
+      if (pos >= zx_length(source)) {
+        return zx_props("done", zx_bool(1));
+      }
+      item = zx_get(source, pos);
+    }
+    zx_method(queue, "push", item);
+  }
+  Value value = zx_get(queue, pos - first);
+  zx_set(positions, id, pos + 1);
+  double low = pos + 1;
+  for (int i = 0; i < zx_length(positions); i++) {
+    if (zx_number(zx_get(positions, i)) < low) {
+      low = zx_number(zx_get(positions, i));
+    }
+  }
+  if (low > first) {
+    zx_method(queue, "splice", 0, low - first);
+    zx_set(shared, "base", low);
+  }
+  return zx_props("done", zx_bool(0), "value", value);
+}
+
+static Value it_tee(Value ctx, Value args) {
+  (void)ctx;
+  Value source = zx_get(args, 0), positions = zx_array(), out = zx_array();
+  int n = zx_length(args) > 1 ? (int)zx_number(zx_get(args, 1)) : 2;
+  if (n < 0) {
+    py_throw("ValueError", "n must be >= 0");
+  }
+  int lazy = zx_equal(zxv_typeof(zx_get(source, "next")), "function");
+  Value shared =
+      zx_props("source", lazy ? source : py_to_array(source), "lazy", zx_bool(lazy),
+               "queue", zx_array(), "positions", positions, "base", 0);
+  for (int i = 0; i < n; i++) {
+    zx_set(positions, i, 0);
+    zx_set(out, i, make_lazy_iter(tee_next, zx_props("shared", shared, "id", i)));
+  }
+  return py_tuple_from_array(out);
+}
+
 static void zx_module_init(void) {
+  zxv_export("tee", zxv_bind(it_tee, zx_undefined()),
+             "(iterable: any, n?: number) => any[]");
   zx_value chain_fn = zxv_bind(it_chain, zxv_undefined());
   zxv_set(chain_fn, zxv_string("from_iterable"),
           zxv_bind(it_chain_from_iterable, zxv_undefined()));

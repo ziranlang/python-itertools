@@ -9,6 +9,7 @@ enum Operation {
   FLOOR_DIVIDE,
   REMAINDER,
   POWER,
+  LESS,
   NEGATE,
   POSITIVE,
   ABSOLUTE
@@ -56,6 +57,8 @@ static Value arithmetic(Value mode, Value args) {
       py_throw("ZeroDivisionError", "zero cannot be raised to a negative power");
     }
     return zx(pow(x, y));
+  case LESS:
+    return zx_bool(x < y);
   case NEGATE:
     return zx(-x);
   case POSITIVE:
@@ -155,6 +158,7 @@ static Value attrgetter(Value context, Value args) {
 static void zx_module_init(void) {
   zxv_export("attrgetter", zxv_bind(attrgetter, zx_null()),
              "(...names: string[]) => (obj: any) => any");
+  zxv_export("lt", zxv_bind(arithmetic, zx(LESS)), "(a: number, b: number) => boolean");
   zxv_export("add", zxv_bind(arithmetic, zx(PLUS)), "(a: any, b: any) => any");
   zxv_export("sub", zxv_bind(arithmetic, zx(MINUS)),
              "(a: number, b: number) => number");

@@ -1,4 +1,7 @@
 #include "py_common.h"
+#include <zx.h>
+static Value cache_clear(Value st, Value args);
+static Value cache_info(Value st, Value args);
 
 static zx_value partial_invoke(zx_value state, zx_value args) {
   zx_value fn = zxv_get(state, zxv_string("fn"));
@@ -124,7 +127,11 @@ static zx_value lru_decorate(zx_value max_v, zx_value args) {
   zx_value fn = zxv_get(args, zxv_number(0));
   zx_value st = zxv_record("fn", fn, "maxsize", max_v, "keys", zxv_array(), "vals",
                            zxv_array(), "hits", zxv_number(0), "misses", zxv_number(0));
-  return zxv_bind(lru_call, st);
+  Value wrapped = zxv_bind(lru_call, st);
+  zx_set(wrapped, "cache_info", zxv_bind(cache_info, st));
+  zx_set(wrapped, "cache_clear", zxv_bind(cache_clear, st));
+  zx_set(wrapped, "__wrapped__", fn);
+  return wrapped;
 }
 
 static zx_value fn_lru_cache(zx_value ctx, zx_value args) {
@@ -166,7 +173,306 @@ static zx_value fn_cmp_to_key(zx_value ctx, zx_value args) {
   return zxv_bind(cmp_key_wrap, zxv_get(args, zxv_number(0)));
 }
 
+static Value cache_info(Value st, Value args) {
+  (void)args;
+  Value max = zx_get(st, "maxsize");
+  Value info = py_tuple_from_array(zx_list(zx_get(st, "hits"), zx_get(st, "misses"),
+                                           zx_number(max) < 0 ? zx_null() : max,
+                                           zx_length(zx_get(st, "keys"))));
+  zx_set(info, "hits", zx_get(info, 0));
+  zx_set(info, "misses", zx_get(info, 1));
+  zx_set(info, "maxsize", zx_get(info, 2));
+  zx_set(info, "currsize", zx_get(info, 3));
+  return info;
+}
+
+static Value cache_clear(Value st, Value args) {
+  (void)args;
+  zx_set(st, "keys", zx_array());
+  zx_set(st, "vals", zx_array());
+  zx_set(st, "hits", 0);
+  zx_set(st, "misses", 0);
+  return zx_null();
+}
+
+static Value wrapper_assignments(void) {
+  return py_tuple_from_array(zx_list("__module__", "__name__", "__qualname__",
+                                     "__doc__", "__annotations__", "__type_params__"));
+}
+
+static Value wrapper_updates(void) {
+  return py_tuple_from_array(zx_list("__dict__"));
+}
+
+static Value fn_update_wrapper(Value ctx, Value args) {
+  (void)ctx;
+  Value kw;
+  size_t n = py_split_args(args, &kw);
+  Value dst = py_require_arg(args, n, 0, kw, "wrapper"),
+        src = py_require_arg(args, n, 1, kw, "wrapped");
+  Value assigned =
+      py_to_array(py_arg(args, n, 2, kw, "assigned", wrapper_assignments()));
+  Value updated = py_to_array(py_arg(args, n, 3, kw, "updated", wrapper_updates()));
+  for (int i = 0; i < zx_length(assigned); i++) {
+    Value k = zx_get(assigned, i), v = zxv_get(src, k);
+    if (!zx_equal(v, zx_undefined())) {
+      zxv_set(dst, k, v);
+    }
+  }
+  for (int i = 0; i < zx_length(updated); i++) {
+    Value name = zx_get(updated, i), from = zxv_get(src, name), to = zxv_get(dst, name);
+    /* In ZX, a function's own properties hold its Python instance dictionary. */
+    if (zx_equal(name, "__dict__")) {
+      if (py_absent(from)) {
+        from = src;
+      }
+      if (py_absent(to)) {
+        to = dst;
+      }
+    }
+    if (py_absent(to)) {
+      py_throw_val("AttributeError", name);
+    }
+    if (py_absent(from)) {
+      continue;
+    }
+    Value keys = zxv_keys(from);
+    for (int j = 0; j < zx_length(keys); j++) {
+      Value key = zx_get(keys, j);
+      if (zx_equal(from, src) &&
+          zx_number(zx_method(wrapper_assignments(), "indexOf", key)) >= 0) {
+        continue;
+      }
+      zxv_set(to, key, zxv_get(from, key));
+    }
+  }
+  zx_set(dst, "__wrapped__", src);
+  return dst;
+}
+
+static Value apply_wraps(Value options, Value args) {
+  return fn_update_wrapper(zx_null(), zx_list(zx_get(args, 0), zx_get(options, 0),
+                                              zx_get(options, 1), zx_get(options, 2)));
+}
+
+static Value fn_wraps(Value ctx, Value args) {
+  (void)ctx;
+  Value kw;
+  size_t n = py_split_args(args, &kw);
+  return zxv_bind(apply_wraps,
+                  zx_list(py_require_arg(args, n, 0, kw, "wrapped"),
+                          py_arg(args, n, 1, kw, "assigned", wrapper_assignments()),
+                          py_arg(args, n, 2, kw, "updated", wrapper_updates())));
+}
+
+static Value bind_partialmethod(Value spec, Value args) {
+  Value instance = zx_get(args, 0), fn = zx_get(spec, 0);
+  Value fixed = zx_method(spec, "slice", 1);
+  if (!py_absent(instance)) {
+    zx_method(fixed, "unshift", instance);
+  }
+  zx_method(fixed, "unshift", fn);
+  return fn_partial(zx_null(), fixed);
+}
+
+static Value fn_partialmethod(Value ctx, Value args) {
+  (void)ctx;
+  if (!zx_equal(zxv_typeof(zx_get(args, 0)), "function")) {
+    py_throw("TypeError", "partialmethod requires a callable");
+  }
+  return zx_props("func", zx_get(args, 0), "__get__",
+                  zxv_bind(bind_partialmethod, args));
+}
+
+static Value set_cached_name(Value self, Value args) {
+  Value old = zx_get(self, "attrname"), name = zx_get(args, 1);
+  if (!py_absent(old) && !zx_equal(old, name)) {
+    py_throw("TypeError",
+             "Cannot assign the same cached_property to two different names");
+  }
+  zx_set(self, "attrname", name);
+  return zx_null();
+}
+
+static Value get_cached(Value self, Value args) {
+  Value instance = zx_get(args, 0), name = zx_get(self, "attrname");
+  if (py_absent(instance)) {
+    return self;
+  }
+  if (py_absent(name)) {
+    py_throw("TypeError",
+             "Cannot use cached_property instance without calling __set_name__ on it");
+  }
+  Value result = zxv_get(instance, name);
+  if (zx_equal(result, zx_undefined())) {
+    result = zx_call(zx_get(self, "func"), instance);
+    zxv_set(instance, name, result);
+  }
+  return result;
+}
+
+static Value fn_cached_property(Value ctx, Value args) {
+  (void)ctx;
+  Value d = zx_props("func", zx_get(args, 0), "attrname", zx_null());
+  zx_set(d, "__get__", zxv_bind(get_cached, d));
+  zx_set(d, "__set_name__", zxv_bind(set_cached_name, d));
+  return d;
+}
+
+/* Keep user-defined types as identities. Primitive values in the portable ABI
+ * use the corresponding Python type name as their dispatch key. */
+static Value type_key(Value cls) {
+  Value name = zx_get(cls, "__name__");
+  if (zx_equal(name, "int") || zx_equal(name, "bool") || zx_equal(name, "str") ||
+      zx_equal(name, "float") || zx_equal(name, "list") || zx_equal(name, "tuple") ||
+      zx_equal(name, "object") || zx_equal(name, "NoneType")) {
+    return name;
+  }
+  return cls;
+}
+
+static Value value_type(Value v) {
+  if (py_absent(v)) {
+    return zx("NoneType");
+  }
+  if (zxv_is_number(v)) {
+    return zx(floor(zx_number(v)) == zx_number(v) ? "int" : "float");
+  }
+  if (zxv_is_string(v)) {
+    return zx("str");
+  }
+  if (zx_equal(zxv_typeof(v), "boolean")) {
+    return zx("bool");
+  }
+  if (zxv_is_array(v)) {
+    return zx(zx_truth(zx_get(v, "$tuple")) ? "tuple" : "list");
+  }
+  return zx_get(v, "$type");
+}
+
+static Value choose_dispatch(Value registry, Value args) {
+  Value cls = type_key(zx_get(args, 0));
+  while (!py_absent(cls)) {
+    for (int i = (int)zx_length(registry) - 1; i >= 0; i--) {
+      Value pair = zx_get(registry, i);
+      if (zx_equal(zx_get(pair, 0), cls)) {
+        return zx_get(pair, 1);
+      }
+    }
+    cls = zx_equal(cls, "bool") ? zx("int") : zx_get(cls, "__base__");
+  }
+  return zx_get(zx_get(registry, 0), 1);
+}
+
+static Value register_handler(Value state, Value args) {
+  Value registry = zx_get(state, 0), cls = zx_get(state, 1);
+  if (py_absent(cls)) {
+    cls = type_key(zx_get(args, 0));
+    if (zx_length(args) < 2) {
+      return zxv_bind(register_handler, zx_list(registry, cls));
+    }
+  }
+  Value fn = zx_get(args, zx_length(args) - 1);
+  if (!zx_equal(zxv_typeof(fn), "function")) {
+    py_throw("TypeError", "registered implementation must be callable");
+  }
+  for (int i = 0; i < zx_length(registry); i++) {
+    Value entry = zx_get(registry, i);
+    if (zx_equal(zx_get(entry, 0), cls)) {
+      zx_set(entry, 1, fn);
+      return fn;
+    }
+  }
+  zx_method(registry, "push", zx_list(cls, fn));
+  return fn;
+}
+
+static Value call_dispatch(Value state, Value args) {
+  if (!zx_length(args)) {
+    py_throw("TypeError", "dispatch requires a positional argument");
+  }
+  Value fn = choose_dispatch(zx_get(state, 0), zx_list(value_type(zx_get(args, 0))));
+  Value instance = zx_get(state, 1);
+  if (!py_absent(instance)) {
+    args = zx_method(zx_list(instance), "concat", args);
+  }
+  return zxv_call(fn, args);
+}
+
+static Value bind_dispatch(Value d, Value args) {
+  Value bound =
+      zxv_bind(call_dispatch, zx_list(zx_get(d, "_registry"), zx_get(args, 0)));
+  zx_set(bound, "register", zx_get(d, "register"));
+  return bound;
+}
+
+static Value fn_dispatch(Value method, Value args) {
+  Value def = zx_get(args, 0), registry = zx_list(zx_list("object", def));
+  Value d = zx_truth(method) ? zx_object()
+                             : zxv_bind(call_dispatch, zx_list(registry, zx_null()));
+  zx_set(d, "_registry", registry);
+  zx_set(d, "register", zxv_bind(register_handler, zx_list(registry, zx_null())));
+  zx_set(d, "dispatch", zxv_bind(choose_dispatch, registry));
+  zx_set(d, "__wrapped__", def);
+  if (zx_truth(method)) {
+    zx_set(d, "__get__", zxv_bind(bind_dispatch, d));
+  }
+  return d;
+}
+
+/* Derive each missing relation from the user-supplied root and equality. */
+static Value compare_order(Value relation, Value args) {
+  Value cls = zx_get(relation, 0), a = zx_get(args, 0), b = zx_get(args, 1);
+  int source = (int)zx_number(zx_get(relation, 1)),
+      target = (int)zx_number(zx_get(relation, 2));
+  int result = zx_truth(zxv_call(zx_get(relation, 3), args));
+  if ((source < 2) != (target < 2)) {
+    result = !result;
+  }
+  if (((source ^ target) & 1) != ((source < 2) != (target < 2))) {
+    Value eq = zx_get(cls, "__eq__");
+    int same = py_absent(eq) ? zx_equal(a, b) : zx_truth(zx_call(eq, a, b));
+    result = (target & 1) ? (result || same) : (result && !same);
+  }
+  return zx_bool(result);
+}
+
+static Value fn_total_ordering(Value ctx, Value args) {
+  (void)ctx;
+  const char *names[] = {"__lt__", "__le__", "__gt__", "__ge__"};
+  Value cls = zx_get(args, 0);
+  int source = 0;
+  while (source < 4 && py_absent(zx_get(cls, names[source]))) {
+    source++;
+  }
+  if (source == 4) {
+    py_throw("ValueError", "must define at least one ordering operation");
+  }
+  Value root = zx_get(cls, names[source]);
+  for (int i = 0; i < 4; i++) {
+    if (py_absent(zx_get(cls, names[i]))) {
+      zx_set(cls, names[i], zxv_bind(compare_order, zx_list(cls, source, i, root)));
+    }
+  }
+  return cls;
+}
+
 static void zx_module_init(void) {
+  zxv_export("WRAPPER_ASSIGNMENTS", wrapper_assignments(), "string[]");
+  zxv_export("WRAPPER_UPDATES", wrapper_updates(), "string[]");
+  zxv_export("wraps", zxv_bind(fn_wraps, zx_null()),
+             "(wrapped: any, assigned?: any, updated?: any) => any");
+  zxv_export("update_wrapper", zxv_bind(fn_update_wrapper, zx_null()),
+             "(wrapper: any, wrapped: any, assigned?: any, updated?: any) => any");
+  zxv_export("partialmethod", zxv_bind(fn_partialmethod, zx_null()),
+             "(func: any, ...args: any[]) => any");
+  zxv_export("cached_property", zxv_bind(fn_cached_property, zx_null()),
+             "(func: any) => any");
+  zxv_export("singledispatch", zxv_bind(fn_dispatch, zx_bool(0)), "(func: any) => any");
+  zxv_export("singledispatchmethod", zxv_bind(fn_dispatch, zx_bool(1)),
+             "(func: any) => any");
+  zxv_export("total_ordering", zxv_bind(fn_total_ordering, zx_null()),
+             "(cls: any) => any");
   zxv_export("partial", zxv_bind(fn_partial, zxv_undefined()),
              "(func: any, ...args: any[]) => any");
   zxv_export("reduce", zxv_bind(fn_reduce, zxv_undefined()),
