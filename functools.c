@@ -1,4 +1,4 @@
-#include "py_common.h"
+#include "../python/py_common.h"
 #include <zx.h>
 static Value cache_clear(Value st, Value args);
 static Value cache_info(Value st, Value args);

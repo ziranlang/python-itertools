@@ -1,4 +1,4 @@
-#include "py_common.h"
+#include "../python/py_common.h"
 #include <zx.h>
 
 /* Lazy iterator constructor helpers + finite combinators in portable C99. */
