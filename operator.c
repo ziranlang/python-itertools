@@ -117,7 +117,44 @@ static Value itemgetter(Value context, Value args) {
   return zxv_bind(getitem, py_to_array(args));
 }
 
+static Value read_attrs(Value paths, Value args) {
+  Value result = zx_array();
+  for (int i = 0; i < zx_length(paths); i++) {
+    Value parts = zx_get(paths, i), obj = zx_get(args, 0);
+    for (int j = 0; j < zx_length(parts); j++) {
+      Value key = zx_get(parts, j);
+      obj = zxv_get(obj, key);
+      if (zx_equal(obj, zx_undefined())) {
+        py_throw_val("AttributeError", key);
+      }
+    }
+    if (zx_length(paths) == 1) {
+      return obj;
+    }
+    zx_set(result, i, obj);
+  }
+  return py_tuple_from_array(result);
+}
+
+static Value attrgetter(Value context, Value args) {
+  (void)context;
+  if (!zx_length(args)) {
+    py_throw("TypeError", "attrgetter expected at least one argument");
+  }
+  Value paths = zx_array();
+  for (int i = 0; i < zx_length(args); i++) {
+    Value name = zx_get(args, i);
+    if (!zxv_is_string(name)) {
+      py_throw("TypeError", "attribute name must be a string");
+    }
+    zx_set(paths, i, zx_method(name, "split", "."));
+  }
+  return zxv_bind(read_attrs, paths);
+}
+
 static void zx_module_init(void) {
+  zxv_export("attrgetter", zxv_bind(attrgetter, zx_null()),
+             "(...names: string[]) => (obj: any) => any");
   zxv_export("add", zxv_bind(arithmetic, zx(PLUS)), "(a: any, b: any) => any");
   zxv_export("sub", zxv_bind(arithmetic, zx(MINUS)),
              "(a: number, b: number) => number");
