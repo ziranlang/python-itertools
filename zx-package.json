@@ -4,7 +4,7 @@
   "license": "BSD-3-Clause",
   "description": "Python interfaces for itertools, functools, operator.",
   "dependencies": {
-    "ziran/python": "59068624fb7e2946194f0e9b7dd22063b7e947fa"
+    "ziran/python": "d9bea7f1c5d0f965b8418e2726dc16824b09a5a1"
   },
   "entries": {
     "itertools": {
