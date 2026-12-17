@@ -15,8 +15,18 @@ enum Operation {
   ABSOLUTE
 };
 
-static Value arithmetic(Value mode, Value args) {
-  int op = (int)zx_number(mode);
+static const char *zero_division(int op, int real) {
+  if (op == DIVIDE) {
+    return real ? "float division by zero" : "division by zero";
+  }
+  if (op == FLOOR_DIVIDE) {
+    return real ? "float floor division by zero" : "integer division or modulo by zero";
+  }
+  return real ? "float modulo by zero" : "integer modulo by zero";
+}
+
+static Value arithmetic(Value context, Value args) {
+  int op = (int)zx_number(py_numeric_payload(context));
   if (zx_length(args) != (op >= NEGATE ? 1 : 2)) {
     py_throw("TypeError", "invalid operator argument count");
   }
@@ -32,40 +42,68 @@ static Value arithmetic(Value mode, Value args) {
     Value items = zxv_method1(a, "concat", b);
     return tuple ? py_tuple_from_array(items) : items;
   }
-  if (!zxv_is_number(a) || (op < NEGATE && !zxv_is_number(b))) {
+  if (!py_is_real(a) || (op < NEGATE && !py_is_real(b))) {
     py_throw("TypeError", "unsupported operand type");
   }
-  double x = zx_number(a), y = op < NEGATE ? zx_number(b) : 0;
+  int real = py_is_float(a) || (op < NEGATE && py_is_float(b));
+  double x = zx_number(a), y = op < NEGATE ? zx_number(b) : 0, result;
   if ((op == DIVIDE || op == FLOOR_DIVIDE || op == REMAINDER) && y == 0) {
-    py_throw("ZeroDivisionError", "division by zero");
+    py_throw("ZeroDivisionError", zero_division(op, real));
   }
   switch (op) {
   case PLUS:
-    return zx(x + y);
+    result = x + y;
+    break;
   case MINUS:
-    return zx(x - y);
+    result = x - y;
+    break;
   case PRODUCT:
-    return zx(x * y);
+    result = x * y;
+    break;
   case DIVIDE:
-    return zx(x / y);
+    return py_float(context, x / y);
   case FLOOR_DIVIDE:
-    return zx(floor(x / y));
+    result = floor(x / y);
+    break;
   case REMAINDER:
-    return zx(x - y * floor(x / y));
+    result = x - y * floor(x / y);
+    break;
   case POWER:
     if (x == 0 && y < 0) {
-      py_throw("ZeroDivisionError", "zero cannot be raised to a negative power");
+      py_throw("ZeroDivisionError", "0.0 cannot be raised to a negative power");
     }
-    return zx(pow(x, y));
+    result = pow(x, y);
+    real = real || y < 0;
+    break;
   case LESS:
     return zx_bool(x < y);
   case NEGATE:
-    return zx(-x);
+    result = -x;
+    break;
   case POSITIVE:
     return a;
   default:
-    return zx(fabs(x));
+    result = fabs(x);
   }
+  return real ? py_float(context, result) : zx(result + 0.0);
+}
+
+static const struct {
+  const char *name;
+  int op;
+} operations[] = {{"lt", LESS},       {"add", PLUS},       {"sub", MINUS},
+                  {"mul", PRODUCT},   {"truediv", DIVIDE}, {"floordiv", FLOOR_DIVIDE},
+                  {"mod", REMAINDER}, {"pow", POWER},      {"neg", NEGATE},
+                  {"pos", POSITIVE},  {"abs", ABSOLUTE}};
+
+static Value python_numeric(Value unused, Value args) {
+  (void)unused;
+  Value factory = zx_get(args, 0), result = zx_object();
+  for (size_t i = 0; i < sizeof operations / sizeof *operations; i++) {
+    zx_set(result, operations[i].name,
+           zxv_bind(arithmetic, py_numeric_context(factory, zx(operations[i].op))));
+  }
+  return result;
 }
 
 static Value item(Value obj, Value key) {
@@ -156,6 +194,8 @@ static Value attrgetter(Value context, Value args) {
 }
 
 static void zx_module_init(void) {
+  zxv_export("_python_numeric", zxv_bind(python_numeric, zx_undefined()),
+             "(wrap: (value: number) => any) => any");
   zxv_export("attrgetter", zxv_bind(attrgetter, zx_null()),
              "(...names: string[]) => (obj: any) => any");
   zxv_export("lt", zxv_bind(arithmetic, zx(LESS)), "(a: number, b: number) => boolean");
