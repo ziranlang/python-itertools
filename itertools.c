@@ -536,46 +536,28 @@ static Value it_tee(Value ctx, Value args) {
 }
 
 static void zx_module_init(void) {
-  zxv_export("tee", zxv_bind(it_tee, zx_undefined()),
-             "(iterable: any, n?: number) => any[]");
+  zxv_export("tee", zxv_bind(it_tee, zx_undefined()));
   zx_value chain_fn = zxv_bind(it_chain, zxv_undefined());
   zxv_set(chain_fn, zxv_string("from_iterable"),
           zxv_bind(it_chain_from_iterable, zxv_undefined()));
-  zxv_export("chain", chain_fn, "any");
-  zxv_export("count", zxv_bind(it_count, zxv_undefined()),
-             "(start?: number, step?: number) => any");
-  zxv_export("cycle", zxv_bind(it_cycle, zxv_undefined()), "(iterable: any) => any");
-  zxv_export("repeat", zxv_bind(it_repeat, zxv_undefined()),
-             "(object: any, times?: number) => any");
-  zxv_export("islice", zxv_bind(it_islice, zxv_undefined()),
-             "(...args: any[]) => any[]");
-  zxv_export("accumulate", zxv_bind(it_accumulate, zxv_undefined()),
-             "(iterable: any, func?: any, initial?: any) => any[]");
-  zxv_export("compress", zxv_bind(it_compress, zxv_undefined()),
-             "(data: any, selectors: any) => any[]");
-  zxv_export("dropwhile", zxv_bind(it_dropwhile, zxv_undefined()),
-             "(predicate: any, iterable: any) => any[]");
-  zxv_export("takewhile", zxv_bind(it_takewhile, zxv_undefined()),
-             "(predicate: any, iterable: any) => any[]");
-  zxv_export("filterfalse", zxv_bind(it_filterfalse, zxv_undefined()),
-             "(predicate: any, iterable: any) => any[]");
-  zxv_export("starmap", zxv_bind(it_starmap, zxv_undefined()),
-             "(func: any, iterable: any) => any[]");
-  zxv_export("zip_longest", zxv_bind(it_zip_longest, zxv_undefined()),
-             "(...args: any[]) => any[]");
-  zxv_export("product", zxv_bind(it_product, zxv_undefined()),
-             "(...args: any[]) => any[]");
-  zxv_export("permutations", zxv_bind(it_permutations, zxv_undefined()),
-             "(iterable: any, r?: number) => any[]");
-  zxv_export("combinations", zxv_bind(it_combinations, zxv_undefined()),
-             "(iterable: any, r: number) => any[]");
+  zxv_export("chain", chain_fn);
+  zxv_export("count", zxv_bind(it_count, zxv_undefined()));
+  zxv_export("cycle", zxv_bind(it_cycle, zxv_undefined()));
+  zxv_export("repeat", zxv_bind(it_repeat, zxv_undefined()));
+  zxv_export("islice", zxv_bind(it_islice, zxv_undefined()));
+  zxv_export("accumulate", zxv_bind(it_accumulate, zxv_undefined()));
+  zxv_export("compress", zxv_bind(it_compress, zxv_undefined()));
+  zxv_export("dropwhile", zxv_bind(it_dropwhile, zxv_undefined()));
+  zxv_export("takewhile", zxv_bind(it_takewhile, zxv_undefined()));
+  zxv_export("filterfalse", zxv_bind(it_filterfalse, zxv_undefined()));
+  zxv_export("starmap", zxv_bind(it_starmap, zxv_undefined()));
+  zxv_export("zip_longest", zxv_bind(it_zip_longest, zxv_undefined()));
+  zxv_export("product", zxv_bind(it_product, zxv_undefined()));
+  zxv_export("permutations", zxv_bind(it_permutations, zxv_undefined()));
+  zxv_export("combinations", zxv_bind(it_combinations, zxv_undefined()));
   zxv_export("combinations_with_replacement",
-             zxv_bind(it_combinations_wr, zxv_undefined()),
-             "(iterable: any, r: number) => any[]");
-  zxv_export("pairwise", zxv_bind(it_pairwise, zxv_undefined()),
-             "(iterable: any) => any[]");
-  zxv_export("batched", zxv_bind(it_batched, zxv_undefined()),
-             "(iterable: any, n: number) => any[]");
-  zxv_export("groupby", zxv_bind(it_groupby, zxv_undefined()),
-             "(iterable: any, key?: any) => any[]");
+             zxv_bind(it_combinations_wr, zxv_undefined()));
+  zxv_export("pairwise", zxv_bind(it_pairwise, zxv_undefined()));
+  zxv_export("batched", zxv_bind(it_batched, zxv_undefined()));
+  zxv_export("groupby", zxv_bind(it_groupby, zxv_undefined()));
 }

@@ -194,28 +194,19 @@ static Value attrgetter(Value context, Value args) {
 }
 
 static void zx_module_init(void) {
-  zxv_export("_python_numeric", zxv_bind(python_numeric, zx_undefined()),
-             "(wrap: (value: number) => any) => any");
-  zxv_export("attrgetter", zxv_bind(attrgetter, zx_null()),
-             "(...names: string[]) => (obj: any) => any");
-  zxv_export("lt", zxv_bind(arithmetic, zx(LESS)), "(a: number, b: number) => boolean");
-  zxv_export("add", zxv_bind(arithmetic, zx(PLUS)), "(a: any, b: any) => any");
-  zxv_export("sub", zxv_bind(arithmetic, zx(MINUS)),
-             "(a: number, b: number) => number");
-  zxv_export("mul", zxv_bind(arithmetic, zx(PRODUCT)),
-             "(a: number, b: number) => number");
-  zxv_export("truediv", zxv_bind(arithmetic, zx(DIVIDE)),
-             "(a: number, b: number) => number");
-  zxv_export("floordiv", zxv_bind(arithmetic, zx(FLOOR_DIVIDE)),
-             "(a: number, b: number) => number");
-  zxv_export("mod", zxv_bind(arithmetic, zx(REMAINDER)),
-             "(a: number, b: number) => number");
-  zxv_export("pow", zxv_bind(arithmetic, zx(POWER)),
-             "(a: number, b: number) => number");
-  zxv_export("neg", zxv_bind(arithmetic, zx(NEGATE)), "(a: number) => number");
-  zxv_export("pos", zxv_bind(arithmetic, zx(POSITIVE)), "(a: number) => number");
-  zxv_export("abs", zxv_bind(arithmetic, zx(ABSOLUTE)), "(a: number) => number");
-  zxv_export("getitem", zxv_bind(getitem, zx_null()), "(obj: any, key: any) => any");
-  zxv_export("itemgetter", zxv_bind(itemgetter, zx_null()),
-             "(...keys: any[]) => (obj: any) => any");
+  zxv_export("_python_numeric", zxv_bind(python_numeric, zx_undefined()));
+  zxv_export("attrgetter", zxv_bind(attrgetter, zx_null()));
+  zxv_export("lt", zxv_bind(arithmetic, zx(LESS)));
+  zxv_export("add", zxv_bind(arithmetic, zx(PLUS)));
+  zxv_export("sub", zxv_bind(arithmetic, zx(MINUS)));
+  zxv_export("mul", zxv_bind(arithmetic, zx(PRODUCT)));
+  zxv_export("truediv", zxv_bind(arithmetic, zx(DIVIDE)));
+  zxv_export("floordiv", zxv_bind(arithmetic, zx(FLOOR_DIVIDE)));
+  zxv_export("mod", zxv_bind(arithmetic, zx(REMAINDER)));
+  zxv_export("pow", zxv_bind(arithmetic, zx(POWER)));
+  zxv_export("neg", zxv_bind(arithmetic, zx(NEGATE)));
+  zxv_export("pos", zxv_bind(arithmetic, zx(POSITIVE)));
+  zxv_export("abs", zxv_bind(arithmetic, zx(ABSOLUTE)));
+  zxv_export("getitem", zxv_bind(getitem, zx_null()));
+  zxv_export("itemgetter", zxv_bind(itemgetter, zx_null()));
 }

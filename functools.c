@@ -458,29 +458,18 @@ static Value fn_total_ordering(Value ctx, Value args) {
 }
 
 static void zx_module_init(void) {
-  zxv_export("WRAPPER_ASSIGNMENTS", wrapper_assignments(), "string[]");
-  zxv_export("WRAPPER_UPDATES", wrapper_updates(), "string[]");
-  zxv_export("wraps", zxv_bind(fn_wraps, zx_null()),
-             "(wrapped: any, assigned?: any, updated?: any) => any");
-  zxv_export("update_wrapper", zxv_bind(fn_update_wrapper, zx_null()),
-             "(wrapper: any, wrapped: any, assigned?: any, updated?: any) => any");
-  zxv_export("partialmethod", zxv_bind(fn_partialmethod, zx_null()),
-             "(func: any, ...args: any[]) => any");
-  zxv_export("cached_property", zxv_bind(fn_cached_property, zx_null()),
-             "(func: any) => any");
-  zxv_export("singledispatch", zxv_bind(fn_dispatch, zx_bool(0)), "(func: any) => any");
-  zxv_export("singledispatchmethod", zxv_bind(fn_dispatch, zx_bool(1)),
-             "(func: any) => any");
-  zxv_export("total_ordering", zxv_bind(fn_total_ordering, zx_null()),
-             "(cls: any) => any");
-  zxv_export("partial", zxv_bind(fn_partial, zxv_undefined()),
-             "(func: any, ...args: any[]) => any");
-  zxv_export("reduce", zxv_bind(fn_reduce, zxv_undefined()),
-             "(func: any, iterable: any, initial?: any) => any");
-  zxv_export("lru_cache", zxv_bind(fn_lru_cache, zxv_undefined()),
-             "(maxsize?: any) => any");
-  zxv_export("cache", zxv_bind(fn_cache, zxv_undefined()),
-             "(user_function: any) => any");
-  zxv_export("cmp_to_key", zxv_bind(fn_cmp_to_key, zxv_undefined()),
-             "(mycmp: any) => any");
+  zxv_export("WRAPPER_ASSIGNMENTS", wrapper_assignments());
+  zxv_export("WRAPPER_UPDATES", wrapper_updates());
+  zxv_export("wraps", zxv_bind(fn_wraps, zx_null()));
+  zxv_export("update_wrapper", zxv_bind(fn_update_wrapper, zx_null()));
+  zxv_export("partialmethod", zxv_bind(fn_partialmethod, zx_null()));
+  zxv_export("cached_property", zxv_bind(fn_cached_property, zx_null()));
+  zxv_export("singledispatch", zxv_bind(fn_dispatch, zx_bool(0)));
+  zxv_export("singledispatchmethod", zxv_bind(fn_dispatch, zx_bool(1)));
+  zxv_export("total_ordering", zxv_bind(fn_total_ordering, zx_null()));
+  zxv_export("partial", zxv_bind(fn_partial, zxv_undefined()));
+  zxv_export("reduce", zxv_bind(fn_reduce, zxv_undefined()));
+  zxv_export("lru_cache", zxv_bind(fn_lru_cache, zxv_undefined()));
+  zxv_export("cache", zxv_bind(fn_cache, zxv_undefined()));
+  zxv_export("cmp_to_key", zxv_bind(fn_cmp_to_key, zxv_undefined()));
 }
