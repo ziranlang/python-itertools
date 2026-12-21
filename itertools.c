@@ -1,4 +1,5 @@
 #include "../python/py_common.h"
+#include "../python/py_text.h"
 #include <zx.h>
 
 /* Lazy iterator constructor helpers + finite combinators in portable C99. */
@@ -500,7 +501,7 @@ static Value tee_next(Value reader, Value args) {
       }
       item = zx_get(source, pos);
     }
-    zx_method(queue, "push", item);
+    zxv_append(queue, item);
   }
   Value value = zx_get(queue, pos - first);
   zx_set(positions, id, pos + 1);
@@ -511,7 +512,7 @@ static Value tee_next(Value reader, Value args) {
     }
   }
   if (low > first) {
-    zx_method(queue, "splice", 0, low - first);
+    zxv_splice(queue, 0, low - first, zx_undefined());
     zx_set(shared, "base", low);
   }
   return zx_props("done", zx_bool(0), "value", value);

@@ -1,4 +1,5 @@
 #include "../python/py_common.h"
+#include "../python/py_text.h"
 #include <zx.h>
 static Value cache_clear(Value st, Value args);
 static Value cache_info(Value st, Value args);
@@ -102,10 +103,10 @@ static zx_value lru_call(zx_value state, zx_value args) {
               zxv_number(zxv_as_number(zxv_get(state, zxv_string("hits"))) + 1));
       zx_value val = zxv_get(vals, zxv_number((double)i));
       /* Move hit to MRU end. */
-      zxv_method2(keys, "splice", zxv_number((double)i), zxv_number(1));
-      zxv_method2(vals, "splice", zxv_number((double)i), zxv_number(1));
-      zxv_method1(keys, "push", entry);
-      zxv_method1(vals, "push", val);
+      zxv_splice(keys, (double)i, 1, zxv_undefined());
+      zxv_splice(vals, (double)i, 1, zxv_undefined());
+      zxv_append(keys, entry);
+      zxv_append(vals, val);
       return val;
     }
   }
@@ -114,11 +115,11 @@ static zx_value lru_call(zx_value state, zx_value args) {
   zx_value res = zxv_call(fn, args);
   if (maxsize != 0) {
     if (maxsize > 0 && (int)zxv_length(keys) >= maxsize) {
-      zxv_method0(keys, "shift");
-      zxv_method0(vals, "shift");
+      py_list_shift(keys);
+      py_list_shift(vals);
     }
-    zxv_method1(keys, "push", args);
-    zxv_method1(vals, "push", res);
+    zxv_append(keys, args);
+    zxv_append(vals, res);
   }
   return res;
 }
@@ -239,8 +240,7 @@ static Value fn_update_wrapper(Value ctx, Value args) {
     Value keys = zxv_keys(from);
     for (int j = 0; j < zx_length(keys); j++) {
       Value key = zx_get(keys, j);
-      if (zx_equal(from, src) &&
-          zx_number(zx_method(wrapper_assignments(), "indexOf", key)) >= 0) {
+      if (zx_equal(from, src) && zxv_index(wrapper_assignments(), key, 0) >= 0) {
         continue;
       }
       zxv_set(to, key, zxv_get(from, key));
@@ -267,11 +267,11 @@ static Value fn_wraps(Value ctx, Value args) {
 
 static Value bind_partialmethod(Value spec, Value args) {
   Value instance = zx_get(args, 0), fn = zx_get(spec, 0);
-  Value fixed = zx_method(spec, "slice", 1);
+  Value fixed = zxv_range(spec, 1, zx_length(spec) - 1);
   if (!py_absent(instance)) {
-    zx_method(fixed, "unshift", instance);
+    py_list_insert(fixed, 0, instance);
   }
-  zx_method(fixed, "unshift", fn);
+  py_list_insert(fixed, 0, fn);
   return fn_partial(zx_null(), fixed);
 }
 
@@ -383,7 +383,7 @@ static Value register_handler(Value state, Value args) {
       return fn;
     }
   }
-  zx_method(registry, "push", zx_list(cls, fn));
+  zxv_append(registry, zx_list(cls, fn));
   return fn;
 }
 
@@ -394,7 +394,7 @@ static Value call_dispatch(Value state, Value args) {
   Value fn = choose_dispatch(zx_get(state, 0), zx_list(value_type(zx_get(args, 0))));
   Value instance = zx_get(state, 1);
   if (!py_absent(instance)) {
-    args = zx_method(zx_list(instance), "concat", args);
+    args = py_list_concat(zx_list(instance), args);
   }
   return zxv_call(fn, args);
 }

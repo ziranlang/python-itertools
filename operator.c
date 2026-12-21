@@ -1,4 +1,5 @@
 #include "../python/py_common.h"
+#include "../python/py_text.h"
 #include <zx.h>
 
 enum Operation {
@@ -39,7 +40,7 @@ static Value arithmetic(Value context, Value args) {
     if (tuple != zx_truth(zx_get(b, "$tuple"))) {
       py_throw("TypeError", "incompatible sequences");
     }
-    Value items = zxv_method1(a, "concat", b);
+    Value items = py_list_concat(a, b);
     return tuple ? py_tuple_from_array(items) : items;
   }
   if (!py_is_real(a) || (op < NEGATE && !py_is_real(b))) {
@@ -188,7 +189,7 @@ static Value attrgetter(Value context, Value args) {
     if (!zxv_is_string(name)) {
       py_throw("TypeError", "attribute name must be a string");
     }
-    zx_set(paths, i, zx_method(name, "split", "."));
+    zx_set(paths, i, py_split(name, zx(".")));
   }
   return zxv_bind(read_attrs, paths);
 }
