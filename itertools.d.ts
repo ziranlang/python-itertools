@@ -35,6 +35,6 @@ export declare function cycle(...args: any[]): any;
 
 export declare function count(...args: any[]): any;
 
-export const chain: any;
+export declare const chain: any;
 
 export declare function tee(...args: any[]): any;

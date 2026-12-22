@@ -23,5 +23,5 @@ export declare function update_wrapper(...args: any[]): any;
 
 export declare function wraps(...args: any[]): any;
 
-export const WRAPPER_UPDATES: any;
-export const WRAPPER_ASSIGNMENTS: any;
+export declare const WRAPPER_UPDATES: any;
+export declare const WRAPPER_ASSIGNMENTS: any;
