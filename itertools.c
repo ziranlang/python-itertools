@@ -1,4 +1,4 @@
-#include "../python/py_common.h"
+#include "../python/py_equal.h"
 #include "../python/py_text.h"
 #include <zx.h>
 
@@ -191,7 +191,7 @@ static zx_value it_compress(zx_value ctx, zx_value args) {
   size_t lim = ld < ls ? ld : ls, oidx = 0;
   zx_value out = zxv_array();
   for (size_t i = 0; i < lim; i++) {
-    if (zxv_truth(zxv_get(sels, zxv_number((double)i)))) {
+    if (py_truth(zxv_get(sels, zxv_number((double)i)))) {
       zxv_set(out, zxv_number((double)oidx++), zxv_get(data, zxv_number((double)i)));
     }
   }
@@ -207,7 +207,7 @@ static zx_value it_dropwhile(zx_value ctx, zx_value args) {
   int dropping = 1;
   for (size_t i = 0; i < len; i++) {
     zx_value v = zxv_get(arr, zxv_number((double)i));
-    if (dropping && zxv_truth(zxv_call1(pred, v))) {
+    if (dropping && py_truth(zxv_call1(pred, v))) {
       continue;
     }
     dropping = 0;
@@ -224,7 +224,7 @@ static zx_value it_takewhile(zx_value ctx, zx_value args) {
   zx_value out = zxv_array();
   for (size_t i = 0; i < len; i++) {
     zx_value v = zxv_get(arr, zxv_number((double)i));
-    if (!zxv_truth(zxv_call1(pred, v))) {
+    if (!py_truth(zxv_call1(pred, v))) {
       break;
     }
     zxv_set(out, zxv_number((double)oidx++), v);
@@ -240,7 +240,7 @@ static zx_value it_filterfalse(zx_value ctx, zx_value args) {
   zx_value out = zxv_array();
   for (size_t i = 0; i < len; i++) {
     zx_value v = zxv_get(arr, zxv_number((double)i));
-    int keep = py_absent(pred) ? !zxv_truth(v) : !zxv_truth(zxv_call1(pred, v));
+    int keep = py_absent(pred) ? !py_truth(v) : !py_truth(zxv_call1(pred, v));
     if (keep) {
       zxv_set(out, zxv_number((double)oidx++), v);
     }
@@ -467,7 +467,7 @@ static zx_value it_groupby(zx_value ctx, zx_value args) {
   for (size_t i = 0; i < len; i++) {
     zx_value item = zxv_get(arr, zxv_number((double)i));
     zx_value k = py_absent(key_fn) ? item : zxv_call1(key_fn, item);
-    if (i == 0 || !zxv_equal(k, cur_key)) {
+    if (i == 0 || !py_equal(k, cur_key)) {
       cur_key = k;
       cur_grp = zxv_array();
       zxv_set(out, zxv_number((double)oidx++),

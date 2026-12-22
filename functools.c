@@ -1,4 +1,4 @@
-#include "../python/py_common.h"
+#include "../python/py_index.h"
 #include "../python/py_text.h"
 #include <zx.h>
 static Value cache_clear(Value st, Value args);
@@ -78,55 +78,55 @@ static zx_value fn_reduce(zx_value ctx, zx_value args) {
   return acc;
 }
 
+/* The arguments of a call as one key. Keyword arguments follow a marker. */
+static Value call_key(Value args) {
+  Value keywords;
+  size_t count = py_split_args(args, &keywords);
+  Value key = zxv_range(args, 0, count);
+  if (!py_absent(keywords)) {
+    zxv_append(key, zx("\1keywords"));
+    Value names = zxv_keys(keywords);
+    for (int i = 0; i < zx_length(names); i++) {
+      zxv_append(key, zx_get(names, i));
+      zxv_append(key, zx_get(keywords, zx_get(names, i)));
+    }
+  }
+  return py_tuple_from_array(key);
+}
+
 static zx_value lru_call(zx_value state, zx_value args) {
   zx_value fn = zxv_get(state, zxv_string("fn"));
   int maxsize = (int)zxv_as_number(zxv_get(state, zxv_string("maxsize")));
-  zx_value keys = zxv_get(state, zxv_string("keys"));
-  zx_value vals = zxv_get(state, zxv_string("vals"));
-  size_t klen = (size_t)zxv_length(keys);
-  size_t alen = (size_t)zxv_length(args);
-  for (size_t i = 0; i < klen; i++) {
-    zx_value entry = zxv_get(keys, zxv_number((double)i));
-    if ((size_t)zxv_length(entry) != alen) {
-      continue;
+  zx_value key = call_key(args);
+  int at = py_store_find(state, key);
+  if (at >= 0) {
+    zxv_set(state, zxv_string("hits"),
+            zxv_number(zxv_as_number(zxv_get(state, zxv_string("hits"))) + 1));
+    zx_value val = zx_get(zx_get(state, "_vals"), at);
+    /* Without a limit the order of use doesn't matter. */
+    if (maxsize > 0) {
+      key = zx_get(zx_get(state, "_keys"), at);
+      py_store_remove(state, at);
+      py_store_add(state, key, val, 0);
     }
-    int match = 1;
-    for (size_t j = 0; j < alen; j++) {
-      if (!zxv_equal(zxv_get(entry, zxv_number((double)j)),
-                     zxv_get(args, zxv_number((double)j)))) {
-        match = 0;
-        break;
-      }
-    }
-    if (match) {
-      zxv_set(state, zxv_string("hits"),
-              zxv_number(zxv_as_number(zxv_get(state, zxv_string("hits"))) + 1));
-      zx_value val = zxv_get(vals, zxv_number((double)i));
-      /* Move hit to MRU end. */
-      zxv_splice(keys, (double)i, 1, zxv_undefined());
-      zxv_splice(vals, (double)i, 1, zxv_undefined());
-      zxv_append(keys, entry);
-      zxv_append(vals, val);
-      return val;
-    }
+    return val;
   }
   zxv_set(state, zxv_string("misses"),
           zxv_number(zxv_as_number(zxv_get(state, zxv_string("misses"))) + 1));
   zx_value res = zxv_call(fn, args);
-  if (maxsize != 0) {
-    if (maxsize > 0 && (int)zxv_length(keys) >= maxsize) {
-      py_list_shift(keys);
-      py_list_shift(vals);
+  /* The function may have called itself with the same arguments. */
+  if (maxsize != 0 && py_store_find(state, key) < 0) {
+    if (maxsize > 0 && (int)zx_length(zx_get(state, "_keys")) >= maxsize) {
+      py_store_remove(state, 0);
     }
-    zxv_append(keys, args);
-    zxv_append(vals, res);
+    py_store_add(state, key, res, 0);
   }
   return res;
 }
 
 static zx_value lru_decorate(zx_value max_v, zx_value args) {
   zx_value fn = zxv_get(args, zxv_number(0));
-  zx_value st = zxv_record("fn", fn, "maxsize", max_v, "keys", zxv_array(), "vals",
+  zx_value st = zxv_record("fn", fn, "maxsize", max_v, "_keys", zxv_array(), "_vals",
                            zxv_array(), "hits", zxv_number(0), "misses", zxv_number(0));
   Value wrapped = zxv_bind(lru_call, st);
   zx_set(wrapped, "cache_info", zxv_bind(cache_info, st));
@@ -179,7 +179,7 @@ static Value cache_info(Value st, Value args) {
   Value max = zx_get(st, "maxsize");
   Value info = py_tuple_from_array(zx_list(zx_get(st, "hits"), zx_get(st, "misses"),
                                            zx_number(max) < 0 ? zx_null() : max,
-                                           zx_length(zx_get(st, "keys"))));
+                                           zx_length(zx_get(st, "_keys"))));
   zx_set(info, "hits", zx_get(info, 0));
   zx_set(info, "misses", zx_get(info, 1));
   zx_set(info, "maxsize", zx_get(info, 2));
@@ -189,8 +189,7 @@ static Value cache_info(Value st, Value args) {
 
 static Value cache_clear(Value st, Value args) {
   (void)args;
-  zx_set(st, "keys", zx_array());
-  zx_set(st, "vals", zx_array());
+  py_store_reset(st, zx_array(), zx_array());
   zx_set(st, "hits", 0);
   zx_set(st, "misses", 0);
   return zx_null();

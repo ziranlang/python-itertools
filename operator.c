@@ -1,4 +1,4 @@
-#include "../python/py_common.h"
+#include "../python/py_equal.h"
 #include "../python/py_text.h"
 #include <zx.h>
 
@@ -109,6 +109,7 @@ static Value python_numeric(Value unused, Value args) {
 
 static Value item(Value obj, Value key) {
   if (py_is_map(obj)) {
+    key = py_map_key(obj, key);
     if (!zx_truth(zxv_method1(obj, "has", key))) {
       py_throw_val("KeyError", key);
     }
