@@ -1,505 +1,772 @@
 #include "../python/py_equal.h"
-#include "../python/py_text.h"
 #include <zx.h>
 
-/* Lazy iterator constructor helpers + finite combinators in portable C99. */
+/* Python's itertools. Every function gives an iterator that takes one item of its
+ * source at a time, so sources may be endless. The records of an iterator are its
+ * state; `context` holds Python's `+`, or nothing for other languages. */
 
-static zx_value iter_self(zx_value self, zx_value args) {
+/* --- sources --- */
+
+static int has_method(Value value, const char *name) {
+  return !py_absent(value) &&
+         zx_equal(zxv_typeof(zxv_get(value, zxv_string(name))), "function");
+}
+
+/* An iterator over VALUE. A list is read while it is walked, as in Python. */
+static Value open_source(Value value) {
+  if (zxv_is_array(value)) {
+    return zx_props("list", value, "at", 0);
+  }
+  if (!zxv_is_string(value) && has_method(value, "__iter__")) {
+    value = zx_method(value, "__iter__");
+    if (zxv_is_array(value)) {
+      return zx_props("list", value, "at", 0);
+    }
+  }
+  if (!zxv_is_string(value) &&
+      (has_method(value, "next") || has_method(value, "__next__"))) {
+    return value;
+  }
+  if (py_absent(value) || py_is_real(value) || py_is_bigint(value)) {
+    py_throw_val("TypeError",
+                 zx_join("'", py_type_name(value), "' object is not iterable"));
+  }
+  return zx_props("list", py_to_array(value), "at", 0);
+}
+
+/* The next item in *ITEM, or 0 at the end. */
+static int take(Value source, Value *item) {
+  Value list = zx_get(source, "list");
+  if (zxv_is_array(list)) {
+    double at = zx_number(zx_get(source, "at"));
+    if (at >= zx_length(list)) {
+      return 0;
+    }
+    zx_set(source, "at", at + 1);
+    *item = zx_get(list, at);
+    return 1;
+  }
+  if (has_method(source, "__next__")) {
+    Value outcome = zxv_protect(zx_get(source, "__next__"));
+    *item = zx_get(outcome, 1);
+    if (zx_truth(zx_get(outcome, 0))) {
+      return 1;
+    }
+    if (!py_absent(*item) && zx_equal(zx_get(*item, "kind"), "StopIteration")) {
+      return 0;
+    }
+    zxv_throw(*item);
+  }
+  Value step = zx_method(source, "next");
+  if (zx_truth(zx_get(step, "done"))) {
+    return 0;
+  }
+  *item = zx_get(step, "value");
+  return 1;
+}
+
+/* All items of VALUE as a new array. */
+static Value collect(Value value) {
+  Value source = open_source(value), items = zx_array(), item;
+  while (take(source, &item)) {
+    zxv_append(items, item);
+  }
+  return items;
+}
+
+static Value end(void) {
+  return zx_props("done", zx_bool(1), "value", zx_undefined());
+}
+
+static Value give(Value item) {
+  return zx_props("done", zx_bool(0), "value", item);
+}
+
+static Value give_tuple(Value items) {
+  return give(py_tuple_from_array(items));
+}
+
+static Value iter_self(Value self, Value args) {
   (void)args;
   return self;
 }
 
-static zx_value make_lazy_iter(zx_value (*next_fn)(zx_value, zx_value),
-                               zx_value state) {
-  zx_value it = zxv_record("_st", state);
-  zxv_set(it, zxv_string("next"), zxv_bind(next_fn, state));
-  zxv_set(it, zxv_string("__iter__"), zxv_bind(iter_self, it));
+static Value make_iterator(const char *name, Value (*next)(Value, Value), Value state) {
+  Value it = zx_props("$iteratorName", name, "next", zxv_bind(next, state));
+  zx_set(it, "__iter__", zxv_bind(iter_self, it));
   return it;
 }
 
-static zx_value count_next(zx_value st, zx_value args) {
+/* --- arguments --- */
+
+/* A whole number, also from __index__, or 0 when VALUE is none. */
+static int whole(Value value, double *number) {
+  if (has_method(value, "__index__")) {
+    value = zx_method(value, "__index__");
+  }
+  if (py_is_bigint(value)) {
+    *number = INFINITY;
+    return 1;
+  }
+  if (py_absent(value) || !py_is_real(value) || py_is_float(value)) {
+    return 0;
+  }
+  *number = zx_number(value);
+  return 1;
+}
+
+static double index_argument(Value value) {
+  double number = 0;
+  if (!whole(value, &number)) {
+    py_throw_val("TypeError", zx_join("'", py_type_name(value),
+                                      "' object cannot be interpreted as an integer"));
+  }
+  return number;
+}
+
+static Value add(Value plus, Value left, Value right) {
+  if (py_absent(plus)) {
+    return zx(zx_number(left) + zx_number(right));
+  }
+  return zxv_call2(plus, left, right);
+}
+
+/* --- endless iterators --- */
+
+static Value count_next(Value state, Value args) {
   (void)args;
-  double cur = zxv_as_number(zxv_get(st, zxv_string("cur")));
-  double step = zxv_as_number(zxv_get(st, zxv_string("step")));
-  zxv_set(st, zxv_string("cur"), zxv_number(cur + step));
-  return zxv_record("done", zxv_boolean(0), "value", zxv_number(cur));
+  Value value = zx_get(state, "value");
+  zx_set(state, "value", add(zx_get(state, "plus"), value, zx_get(state, "step")));
+  return give(value);
 }
 
-static zx_value it_count(zx_value ctx, zx_value args) {
-  (void)ctx;
-  zx_value kw;
+static int is_numeric(Value value) {
+  return !py_absent(value) &&
+         (py_is_real(value) || py_is_bigint(value) || has_method(value, "__add__"));
+}
+
+static Value it_count(Value plus, Value args) {
+  Value kw;
   size_t n = py_split_args(args, &kw);
-  double start = zxv_as_number(py_arg(args, n, 0, kw, "start", zxv_number(0)));
-  double step = zxv_as_number(py_arg(args, n, 1, kw, "step", zxv_number(1)));
-  return make_lazy_iter(count_next,
-                        zxv_record("cur", zxv_number(start), "step", zxv_number(step)));
+  Value start = py_arg(args, n, 0, kw, "start", zx(0));
+  Value step = py_arg(args, n, 1, kw, "step", zx(1));
+  if (!is_numeric(start) || !is_numeric(step)) {
+    py_throw("TypeError", "a number is required");
+  }
+  return make_iterator("count", count_next,
+                       zx_props("value", start, "step", step, "plus", plus));
 }
 
-static zx_value cycle_next(zx_value st, zx_value args) {
+static Value cycle_next(Value state, Value args) {
   (void)args;
-  zx_value arr = zxv_get(st, zxv_string("arr"));
-  size_t len = (size_t)zxv_length(arr);
-  if (len == 0) {
-    return zxv_record("done", zxv_boolean(1), "value", zxv_undefined());
+  Value saved = zx_get(state, "saved"), item;
+  if (!zx_truth(zx_get(state, "ended"))) {
+    if (take(zx_get(state, "source"), &item)) {
+      zxv_append(saved, item);
+      return give(item);
+    }
+    zx_set(state, "ended", zx_bool(1));
   }
-  size_t i = (size_t)zxv_as_number(zxv_get(st, zxv_string("i")));
-  zx_value v = zxv_get(arr, zxv_number((double)i));
-  zxv_set(st, zxv_string("i"), zxv_number((double)((i + 1) % len)));
-  return zxv_record("done", zxv_boolean(0), "value", v);
+  if (!zx_length(saved)) {
+    return end();
+  }
+  double at = zx_number(zx_get(state, "at"));
+  zx_set(state, "at", at + 1 < zx_length(saved) ? at + 1 : 0);
+  return give(zx_get(saved, at));
 }
 
-static zx_value it_cycle(zx_value ctx, zx_value args) {
-  (void)ctx;
-  zx_value arr = py_to_array(zxv_get(args, zxv_number(0)));
-  return make_lazy_iter(cycle_next, zxv_record("arr", arr, "i", zxv_number(0)));
+static Value it_cycle(Value context, Value args) {
+  (void)context;
+  return make_iterator("cycle", cycle_next,
+                       zx_props("source", open_source(zx_get(args, 0)), "saved",
+                                zx_array(), "ended", zx_bool(0), "at", 0));
 }
 
-static zx_value repeat_next(zx_value st, zx_value args) {
+static Value repeat_next(Value state, Value args) {
   (void)args;
-  int rem = (int)zxv_as_number(zxv_get(st, zxv_string("rem")));
-  if (rem == 0) {
-    return zxv_record("done", zxv_boolean(1), "value", zxv_undefined());
+  double left = zx_number(zx_get(state, "left"));
+  if (left <= 0) {
+    return end();
   }
-  if (rem > 0) {
-    zxv_set(st, zxv_string("rem"), zxv_number((double)(rem - 1)));
-  }
-  return zxv_record("done", zxv_boolean(0), "value", zxv_get(st, zxv_string("val")));
+  zx_set(state, "left", left - 1);
+  return give(zx_get(state, "value"));
 }
 
-static zx_value it_repeat(zx_value ctx, zx_value args) {
-  (void)ctx;
-  zx_value kw;
+static Value it_repeat(Value context, Value args) {
+  (void)context;
+  Value kw;
   size_t n = py_split_args(args, &kw);
-  zx_value val = py_require_arg(args, n, 0, kw, "object");
-  zx_value times_v = py_arg(args, n, 1, kw, "times", zxv_null());
-  int times = py_absent(times_v) ? -1 : (int)zxv_as_number(times_v);
-  if (!py_absent(times_v) && times < 0) {
-    times = 0;
-  }
-  return make_lazy_iter(repeat_next,
-                        zxv_record("val", val, "rem", zxv_number((double)times)));
+  Value value = py_require_arg(args, n, 0, kw, "object");
+  Value times = py_arg(args, n, 1, kw, "times", zx_undefined());
+  double left = zx_equal(times, zx_undefined()) ? INFINITY : index_argument(times);
+  return make_iterator("repeat", repeat_next, zx_props("value", value, "left", left));
 }
 
-static zx_value it_islice(zx_value ctx, zx_value args) {
-  (void)ctx;
-  zx_value kw;
+/* --- iterators over sources --- */
+
+static Value islice_next(Value state, Value args) {
+  (void)args;
+  Value source = zx_get(state, "source"), item;
+  double seen = zx_number(zx_get(state, "seen")),
+         next = zx_number(zx_get(state, "next"));
+  double stop = zx_number(zx_get(state, "stop"));
+  for (; seen < next; seen++) {
+    if (!take(source, &item)) {
+      zx_set(state, "stop", 0);
+      return end();
+    }
+  }
+  zx_set(state, "seen", seen);
+  if (seen >= stop || !take(source, &item)) {
+    zx_set(state, "stop", 0);
+    return end();
+  }
+  zx_set(state, "seen", seen + 1);
+  zx_set(state, "next", fmin(next + zx_number(zx_get(state, "step")), stop));
+  return give(item);
+}
+
+static double slice_bound(Value value, double fallback, double least,
+                          const char *message) {
+  double number = fallback;
+  if (!py_absent(value) && (!whole(value, &number) || number < least)) {
+    py_throw("ValueError", message);
+  }
+  return number;
+}
+
+static Value it_islice(Value context, Value args) {
+  (void)context;
+  const char *bound =
+      "Indices for islice() must be None or an integer: 0 <= x <= sys.maxsize.";
+  const char *last =
+      "Stop argument for islice() must be None or an integer: 0 <= x <= sys.maxsize.";
+  Value kw;
   size_t n = py_split_args(args, &kw);
-  zx_value src = py_require_arg(args, n, 0, kw, "iterable");
-  size_t start = 0, stop = 0, step = 1;
-  int has_stop = 1;
-  if (n == 2) {
-    zx_value s = zxv_get(args, zxv_number(1));
-    if (py_absent(s)) {
-      has_stop = 0;
-    } else {
-      stop = (size_t)zxv_as_number(s);
-    }
-  } else {
-    start = (size_t)zxv_as_number(zxv_get(args, zxv_number(1)));
-    zx_value s = zxv_get(args, zxv_number(2));
-    if (py_absent(s)) {
-      has_stop = 0;
-    } else {
-      stop = (size_t)zxv_as_number(s);
-    }
-    if (n >= 4 && !py_absent(zxv_get(args, zxv_number(3)))) {
-      step = (size_t)zxv_as_number(zxv_get(args, zxv_number(3)));
-      if (step == 0) {
-        py_throw("ValueError", "Step for islice() must be a positive integer or None.");
+  if (n < 2 || n > 4) {
+    py_throw_val("TypeError",
+                 zx_join("islice expected at ", n < 2 ? "least 2" : "most 4",
+                         " arguments, got ", py_digits((double)n)));
+  }
+  double start = 0, step = 1;
+  double stop = slice_bound(zx_get(args, n == 2 ? 1 : 2), INFINITY, 0, last);
+  if (n > 2) {
+    start = slice_bound(zx_get(args, 1), 0, 0, bound);
+  }
+  if (n > 3) {
+    step = slice_bound(zx_get(args, 3), 1, 1,
+                       "Step for islice() must be a positive integer or None.");
+  }
+  return make_iterator("islice", islice_next,
+                       zx_props("source", open_source(zx_get(args, 0)), "seen", 0,
+                                "next", start, "stop", stop, "step", step));
+}
+
+static Value chain_next(Value state, Value args) {
+  (void)args;
+  for (;;) {
+    Value item, current = zx_get(state, "current");
+    if (py_absent(current)) {
+      if (!take(zx_get(state, "sources"), &item)) {
+        return end();
       }
+      current = open_source(item);
+      zx_set(state, "current", current);
     }
-  }
-  zx_value out = zxv_array();
-  size_t oidx = 0;
-  if (!py_absent(src) &&
-      zxv_equal(zxv_typeof(zxv_get(src, zxv_string("next"))), zxv_string("function"))) {
-    if (!has_stop) {
-      py_throw("ValueError", "cannot materialize unbounded islice");
+    if (take(current, &item)) {
+      return give(item);
     }
-    for (size_t idx = 0; idx < stop; idx++) {
-      zx_value step_res = zxv_method0(src, "next");
-      if (zxv_truth(zxv_get(step_res, zxv_string("done")))) {
-        break;
-      }
-      if (idx >= start && (idx - start) % step == 0) {
-        zxv_set(out, zxv_number((double)oidx++),
-                zxv_get(step_res, zxv_string("value")));
-      }
-    }
-    return out;
+    zx_set(state, "current", zx_undefined());
   }
-  zx_value arr = py_to_array(src);
-  size_t len = (size_t)zxv_length(arr);
-  size_t limit = (!has_stop || stop > len) ? len : stop;
-  for (size_t idx = start; idx < limit; idx += step) {
-    zxv_set(out, zxv_number((double)oidx++), zxv_get(arr, zxv_number((double)idx)));
-  }
-  return out;
 }
 
-static zx_value it_chain(zx_value ctx, zx_value args) {
-  (void)ctx;
-  zx_value out = zxv_array();
-  size_t n = (size_t)zxv_length(args), oidx = 0;
-  for (size_t i = 0; i < n; i++) {
-    zx_value arr = py_to_array(zxv_get(args, zxv_number((double)i)));
-    size_t len = (size_t)zxv_length(arr);
-    for (size_t j = 0; j < len; j++) {
-      zxv_set(out, zxv_number((double)oidx++), zxv_get(arr, zxv_number((double)j)));
-    }
+static Value it_chain(Value context, Value args) {
+  (void)context;
+  return make_iterator(
+      "chain", chain_next,
+      zx_props("sources", open_source(args), "current", zx_undefined()));
+}
+
+static Value it_chain_from_iterable(Value context, Value args) {
+  (void)context;
+  return make_iterator(
+      "chain", chain_next,
+      zx_props("sources", open_source(zx_get(args, 0)), "current", zx_undefined()));
+}
+
+static Value accumulate_next(Value state, Value args) {
+  (void)args;
+  Value total = zx_get(state, "total"), initial = zx_get(state, "initial"), item;
+  if (!zx_equal(initial, zx_undefined())) {
+    zx_set(state, "initial", zx_undefined());
+    zx_set(state, "total", initial);
+    return give(initial);
   }
-  return out;
+  if (!take(zx_get(state, "source"), &item)) {
+    return end();
+  }
+  Value function = zx_get(state, "function");
+  if (!zx_equal(total, zx_undefined())) {
+    item = py_absent(function) ? add(zx_get(state, "plus"), total, item)
+                               : zxv_call2(function, total, item);
+  }
+  zx_set(state, "total", item);
+  return give(item);
 }
 
-static zx_value it_chain_from_iterable(zx_value ctx, zx_value args) {
-  return it_chain(ctx, py_to_array(zxv_get(args, zxv_number(0))));
-}
-
-static zx_value it_accumulate(zx_value ctx, zx_value args) {
-  (void)ctx;
-  zx_value kw;
+static Value it_accumulate(Value plus, Value args) {
+  Value kw;
   size_t n = py_split_args(args, &kw);
-  zx_value arr = py_to_array(py_require_arg(args, n, 0, kw, "iterable"));
-  zx_value fn = py_arg(args, n, 1, kw, "func", zxv_null());
-  zx_value init = py_arg(args, n, 2, kw, "initial", zxv_undefined());
-  size_t len = (size_t)zxv_length(arr);
-  zx_value out = zxv_array();
-  size_t oidx = 0, start = 0;
-  zx_value total = zxv_undefined();
-  if (!zxv_equal(init, zxv_undefined())) {
-    total = init;
-    zxv_set(out, zxv_number((double)oidx++), total);
-  } else if (len > 0) {
-    total = zxv_get(arr, zxv_number(0));
-    zxv_set(out, zxv_number((double)oidx++), total);
-    start = 1;
+  Value initial = py_arg(args, n, 2, kw, "initial", zx_undefined());
+  if (py_absent(initial)) {
+    initial = zx_undefined();
   }
-  for (size_t i = start; i < len; i++) {
-    zx_value cur = zxv_get(arr, zxv_number((double)i));
-    total = py_absent(fn) ? zxv_number(zxv_as_number(total) + zxv_as_number(cur))
-                          : zxv_call2(fn, total, cur);
-    zxv_set(out, zxv_number((double)oidx++), total);
-  }
-  return out;
+  return make_iterator(
+      "accumulate", accumulate_next,
+      zx_props("source", open_source(py_require_arg(args, n, 0, kw, "iterable")),
+               "function", py_arg(args, n, 1, kw, "func", zx_null()), "initial",
+               initial, "total", zx_undefined(), "plus", plus));
 }
 
-static zx_value it_compress(zx_value ctx, zx_value args) {
-  (void)ctx;
-  zx_value data = py_to_array(zxv_get(args, zxv_number(0)));
-  zx_value sels = py_to_array(zxv_get(args, zxv_number(1)));
-  size_t ld = (size_t)zxv_length(data), ls = (size_t)zxv_length(sels);
-  size_t lim = ld < ls ? ld : ls, oidx = 0;
-  zx_value out = zxv_array();
-  for (size_t i = 0; i < lim; i++) {
-    if (py_truth(zxv_get(sels, zxv_number((double)i)))) {
-      zxv_set(out, zxv_number((double)oidx++), zxv_get(data, zxv_number((double)i)));
+static Value compress_next(Value state, Value args) {
+  (void)args;
+  Value item, keep;
+  while (take(zx_get(state, "source"), &item) &&
+         take(zx_get(state, "selectors"), &keep)) {
+    if (py_truth(keep)) {
+      return give(item);
     }
   }
-  return out;
+  return end();
 }
 
-static zx_value it_dropwhile(zx_value ctx, zx_value args) {
-  (void)ctx;
-  zx_value pred = zxv_get(args, zxv_number(0));
-  zx_value arr = py_to_array(zxv_get(args, zxv_number(1)));
-  size_t len = (size_t)zxv_length(arr), oidx = 0;
-  zx_value out = zxv_array();
-  int dropping = 1;
-  for (size_t i = 0; i < len; i++) {
-    zx_value v = zxv_get(arr, zxv_number((double)i));
-    if (dropping && py_truth(zxv_call1(pred, v))) {
-      continue;
-    }
-    dropping = 0;
-    zxv_set(out, zxv_number((double)oidx++), v);
-  }
-  return out;
-}
-
-static zx_value it_takewhile(zx_value ctx, zx_value args) {
-  (void)ctx;
-  zx_value pred = zxv_get(args, zxv_number(0));
-  zx_value arr = py_to_array(zxv_get(args, zxv_number(1)));
-  size_t len = (size_t)zxv_length(arr), oidx = 0;
-  zx_value out = zxv_array();
-  for (size_t i = 0; i < len; i++) {
-    zx_value v = zxv_get(arr, zxv_number((double)i));
-    if (!py_truth(zxv_call1(pred, v))) {
-      break;
-    }
-    zxv_set(out, zxv_number((double)oidx++), v);
-  }
-  return out;
-}
-
-static zx_value it_filterfalse(zx_value ctx, zx_value args) {
-  (void)ctx;
-  zx_value pred = zxv_get(args, zxv_number(0));
-  zx_value arr = py_to_array(zxv_get(args, zxv_number(1)));
-  size_t len = (size_t)zxv_length(arr), oidx = 0;
-  zx_value out = zxv_array();
-  for (size_t i = 0; i < len; i++) {
-    zx_value v = zxv_get(arr, zxv_number((double)i));
-    int keep = py_absent(pred) ? !py_truth(v) : !py_truth(zxv_call1(pred, v));
-    if (keep) {
-      zxv_set(out, zxv_number((double)oidx++), v);
-    }
-  }
-  return out;
-}
-
-static zx_value it_starmap(zx_value ctx, zx_value args) {
-  (void)ctx;
-  zx_value fn = zxv_get(args, zxv_number(0));
-  zx_value arr = py_to_array(zxv_get(args, zxv_number(1)));
-  size_t len = (size_t)zxv_length(arr);
-  zx_value out = zxv_array();
-  for (size_t i = 0; i < len; i++) {
-    zx_value row = py_to_array(zxv_get(arr, zxv_number((double)i)));
-    zxv_set(out, zxv_number((double)i), zxv_call(fn, row));
-  }
-  return out;
-}
-
-static zx_value it_zip_longest(zx_value ctx, zx_value args) {
-  (void)ctx;
-  zx_value kw;
+static Value it_compress(Value context, Value args) {
+  (void)context;
+  Value kw;
   size_t n = py_split_args(args, &kw);
-  zx_value fill = py_arg(args, n, n, kw, "fillvalue", zxv_null());
-  zx_value lists = zxv_array();
-  size_t max_len = 0;
-  for (size_t i = 0; i < n; i++) {
-    zx_value a = py_to_array(zxv_get(args, zxv_number((double)i)));
-    size_t l = (size_t)zxv_length(a);
-    if (l > max_len) {
-      max_len = l;
-    }
-    zxv_set(lists, zxv_number((double)i), a);
-  }
-  zx_value out = zxv_array();
-  for (size_t r = 0; r < max_len; r++) {
-    zx_value tup = zxv_array();
-    for (size_t c = 0; c < n; c++) {
-      zx_value a = zxv_get(lists, zxv_number((double)c));
-      zxv_set(tup, zxv_number((double)c),
-              r < (size_t)zxv_length(a) ? zxv_get(a, zxv_number((double)r)) : fill);
-    }
-    zxv_set(out, zxv_number((double)r), py_tuple_from_array(tup));
-  }
-  return out;
+  return make_iterator(
+      "compress", compress_next,
+      zx_props("source", open_source(py_require_arg(args, n, 0, kw, "data")),
+               "selectors", open_source(py_require_arg(args, n, 1, kw, "selectors"))));
 }
 
-static zx_value it_product(zx_value ctx, zx_value args) {
-  (void)ctx;
-  zx_value kw;
+/* A function and an iterable: dropwhile, takewhile, filterfalse and starmap. */
+static Value over(const char *name, Value (*next)(Value, Value), Value args) {
+  if (zx_length(args) != 2) {
+    py_throw_val("TypeError", zx_join(name, " expected 2 arguments, got ",
+                                      py_digits(zx_length(args))));
+  }
+  return make_iterator(name, next,
+                       zx_props("function", zx_get(args, 0), "source",
+                                open_source(zx_get(args, 1)), "settled", zx_bool(0)));
+}
+
+static Value dropwhile_next(Value state, Value args) {
+  (void)args;
+  Value item;
+  while (take(zx_get(state, "source"), &item)) {
+    if (zx_truth(zx_get(state, "settled"))) {
+      return give(item);
+    }
+    if (!py_truth(zxv_call1(zx_get(state, "function"), item))) {
+      zx_set(state, "settled", zx_bool(1));
+      return give(item);
+    }
+  }
+  return end();
+}
+
+static Value it_dropwhile(Value context, Value args) {
+  (void)context;
+  return over("dropwhile", dropwhile_next, args);
+}
+
+static Value takewhile_next(Value state, Value args) {
+  (void)args;
+  Value item;
+  if (zx_truth(zx_get(state, "settled")) || !take(zx_get(state, "source"), &item)) {
+    return end();
+  }
+  if (py_truth(zxv_call1(zx_get(state, "function"), item))) {
+    return give(item);
+  }
+  zx_set(state, "settled", zx_bool(1));
+  return end();
+}
+
+static Value it_takewhile(Value context, Value args) {
+  (void)context;
+  return over("takewhile", takewhile_next, args);
+}
+
+static Value filterfalse_next(Value state, Value args) {
+  (void)args;
+  Value function = zx_get(state, "function"), item;
+  while (take(zx_get(state, "source"), &item)) {
+    if (!py_truth(py_absent(function) ? item : zxv_call1(function, item))) {
+      return give(item);
+    }
+  }
+  return end();
+}
+
+static Value it_filterfalse(Value context, Value args) {
+  (void)context;
+  return over("filterfalse", filterfalse_next, args);
+}
+
+static Value starmap_next(Value state, Value args) {
+  (void)args;
+  Value item;
+  if (!take(zx_get(state, "source"), &item)) {
+    return end();
+  }
+  return give(zxv_call(zx_get(state, "function"), collect(item)));
+}
+
+static Value it_starmap(Value context, Value args) {
+  (void)context;
+  return over("starmap", starmap_next, args);
+}
+
+static Value zip_longest_next(Value state, Value args) {
+  (void)args;
+  Value sources = zx_get(state, "sources"), row = zx_array(), item;
+  double open = zx_number(zx_get(state, "open"));
+  for (int i = 0; i < zx_length(sources) && open; i++) {
+    Value source = zx_get(sources, i);
+    item = zx_get(state, "fill");
+    if (!py_absent(source) && !take(source, &item)) {
+      zx_set(sources, i, zx_null());
+      open--;
+    }
+    zxv_append(row, item);
+  }
+  zx_set(state, "open", open);
+  return open ? give_tuple(row) : end();
+}
+
+static Value open_all(Value args, size_t count) {
+  Value sources = zx_array();
+  for (size_t i = 0; i < count; i++) {
+    zxv_append(sources, open_source(zx_get(args, (double)i)));
+  }
+  return sources;
+}
+
+static Value it_zip_longest(Value context, Value args) {
+  (void)context;
+  Value kw;
   size_t n = py_split_args(args, &kw);
-  int repeat = (int)zxv_as_number(py_arg(args, n, n, kw, "repeat", zxv_number(1)));
+  return make_iterator("zip_longest", zip_longest_next,
+                       zx_props("sources", open_all(args, n), "open", (double)n, "fill",
+                                py_arg(args, n, n, kw, "fillvalue", zx_null())));
+}
+
+static Value pairwise_next(Value state, Value args) {
+  (void)args;
+  Value source = zx_get(state, "source"), before = zx_get(state, "before"), item;
+  if (zx_equal(before, zx_undefined()) && !take(source, &before)) {
+    return end();
+  }
+  if (!take(source, &item)) {
+    zx_set(state, "source", open_source(zx_array()));
+    return end();
+  }
+  zx_set(state, "before", item);
+  return give_tuple(zx_list(before, item));
+}
+
+static Value it_pairwise(Value context, Value args) {
+  (void)context;
+  return make_iterator(
+      "pairwise", pairwise_next,
+      zx_props("source", open_source(zx_get(args, 0)), "before", zx_undefined()));
+}
+
+static Value batched_next(Value state, Value args) {
+  (void)args;
+  Value batch = zx_array(), item;
+  double size = zx_number(zx_get(state, "size"));
+  while (zx_length(batch) < size && take(zx_get(state, "source"), &item)) {
+    zxv_append(batch, item);
+  }
+  if (!zx_length(batch)) {
+    return end();
+  }
+  if (zx_length(batch) < size && zx_truth(zx_get(state, "strict"))) {
+    py_throw("ValueError", "batched(): incomplete batch");
+  }
+  return give_tuple(batch);
+}
+
+static Value it_batched(Value context, Value args) {
+  (void)context;
+  Value kw;
+  size_t n = py_split_args(args, &kw);
+  Value source = py_require_arg(args, n, 0, kw, "iterable");
+  double size = index_argument(py_require_arg(args, n, 1, kw, "n"));
+  if (size < 1) {
+    py_throw("ValueError", "n must be at least one");
+  }
+  int strict = py_truth(py_arg(args, n, 2, kw, "strict", zx_bool(0)));
+  return make_iterator(
+      "batched", batched_next,
+      zx_props("source", open_source(source), "size", size, "strict", zx_bool(strict)));
+}
+
+/* --- groupby ---
+ * A group reads from the iterator that made it, and ends when that moves on. */
+
+static int group_step(Value state) {
+  Value item, function = zx_get(state, "function");
+  if (!take(zx_get(state, "source"), &item)) {
+    zx_set(state, "ended", zx_bool(1));
+    return 0;
+  }
+  zx_set(state, "key", zx_list(py_absent(function) ? item : zxv_call1(function, item)));
+  zx_set(state, "item", zx_list(item));
+  return 1;
+}
+
+static Value group_next(Value group, Value args) {
+  (void)args;
+  Value state = zx_get(group, "from"), item = zx_get(state, "item");
+  if (!zx_equal(zx_get(state, "group"), zx_get(group, "number")) ||
+      zx_truth(zx_get(state, "ended"))) {
+    return end();
+  }
+  if (py_absent(item)) {
+    if (!group_step(state)) {
+      return end();
+    }
+    item = zx_get(state, "item");
+  }
+  if (!py_equal(zx_get(group, "key"), zx_get(zx_get(state, "key"), 0))) {
+    return end();
+  }
+  zx_set(state, "item", zx_null());
+  return give(zx_get(item, 0));
+}
+
+static Value groupby_next(Value state, Value args) {
+  (void)args;
+  double number = zx_number(zx_get(state, "group")) + 1;
+  zx_set(state, "group", number);
+  Value last = zx_get(state, "last");
+  while (py_absent(zx_get(state, "key")) ||
+         (!py_absent(last) &&
+          py_equal(zx_get(zx_get(state, "key"), 0), zx_get(last, 0)))) {
+    if (!group_step(state)) {
+      return end();
+    }
+  }
+  Value key = zx_get(state, "key");
+  zx_set(state, "last", key);
+  key = zx_get(key, 0);
+  return give_tuple(zx_list(
+      key, make_iterator("_grouper", group_next,
+                         zx_props("from", state, "number", number, "key", key))));
+}
+
+static Value it_groupby(Value context, Value args) {
+  (void)context;
+  Value kw;
+  size_t n = py_split_args(args, &kw);
+  return make_iterator(
+      "groupby", groupby_next,
+      zx_props("source", open_source(py_require_arg(args, n, 0, kw, "iterable")),
+               "function", py_arg(args, n, 1, kw, "key", zx_null()), "group", 0, "key",
+               zx_null(), "last", zx_null(), "item", zx_null(), "ended", zx_bool(0)));
+}
+
+/* --- selections ---
+ * `at` holds the positions in the pools of the next result, or nothing at the end. */
+
+static Value picked(Value pools, Value at) {
+  Value row = zx_array();
+  for (int i = 0; i < zx_length(at); i++) {
+    zxv_append(row, zx_get(zx_get(pools, i), zx_get(at, i)));
+  }
+  return give_tuple(row);
+}
+
+static Value product_next(Value state, Value args) {
+  (void)args;
+  Value pools = zx_get(state, "pools"), at = zx_get(state, "at");
+  if (py_absent(at)) {
+    return end();
+  }
+  Value result = picked(pools, at);
+  int i = (int)zx_length(at) - 1;
+  for (; i >= 0; i--) {
+    double next = zx_number(zx_get(at, i)) + 1;
+    if (next < zx_length(zx_get(pools, i))) {
+      zx_set(at, i, next);
+      return result;
+    }
+    zx_set(at, i, 0);
+  }
+  zx_set(state, "at", zx_null());
+  return result;
+}
+
+static Value it_product(Value context, Value args) {
+  (void)context;
+  Value kw;
+  size_t n = py_split_args(args, &kw);
+  double repeat = index_argument(py_arg(args, n, n, kw, "repeat", zx(1)));
   if (repeat < 0) {
     py_throw("ValueError", "repeat argument cannot be negative");
   }
-  zx_value pools = zxv_array();
-  size_t pidx = 0;
-  for (int r = 0; r < repeat; r++) {
-    for (size_t i = 0; i < n; i++) {
-      zxv_set(pools, zxv_number((double)pidx++),
-              py_to_array(zxv_get(args, zxv_number((double)i))));
-    }
-  }
-  zx_value res = zxv_array();
-  zxv_set(res, zxv_number(0), zxv_array());
-  for (size_t p = 0; p < pidx; p++) {
-    zx_value pool = zxv_get(pools, zxv_number((double)p));
-    size_t plen = (size_t)zxv_length(pool), rlen = (size_t)zxv_length(res);
-    zx_value next = zxv_array();
-    size_t nidx = 0;
-    for (size_t i = 0; i < rlen; i++) {
-      zx_value prefix = zxv_get(res, zxv_number((double)i));
-      size_t pre_len = (size_t)zxv_length(prefix);
-      for (size_t j = 0; j < plen; j++) {
-        zx_value row = zxv_array();
-        for (size_t k = 0; k < pre_len; k++) {
-          zxv_set(row, zxv_number((double)k), zxv_get(prefix, zxv_number((double)k)));
-        }
-        zxv_set(row, zxv_number((double)pre_len), zxv_get(pool, zxv_number((double)j)));
-        zxv_set(next, zxv_number((double)nidx++), row);
-      }
-    }
-    res = next;
-  }
-  size_t rlen = (size_t)zxv_length(res);
-  for (size_t i = 0; i < rlen; i++) {
-    py_tuple_from_array(zxv_get(res, zxv_number((double)i)));
-  }
-  return res;
-}
-
-static void perm_rec(zx_value pool, size_t n, size_t r, int *used, zx_value cur,
-                     size_t depth, zx_value out) {
-  if (depth == r) {
-    zx_value copy = zxv_array();
-    for (size_t i = 0; i < r; i++) {
-      zxv_set(copy, zxv_number((double)i), zxv_get(cur, zxv_number((double)i)));
-    }
-    zxv_set(out, zxv_number(zxv_length(out)), py_tuple_from_array(copy));
-    return;
-  }
+  Value once = zx_array(), pools = zx_array(), at = zx_array();
+  int empty = 0;
   for (size_t i = 0; i < n; i++) {
-    if (used[i]) {
-      continue;
+    zxv_append(once, collect(zx_get(args, (double)i)));
+  }
+  for (double r = 0; r < repeat; r++) {
+    for (size_t i = 0; i < n; i++) {
+      Value pool = zx_get(once, (double)i);
+      empty |= !zx_length(pool);
+      zxv_append(pools, pool);
+      zxv_append(at, zx(0));
     }
-    used[i] = 1;
-    zxv_set(cur, zxv_number((double)depth), zxv_get(pool, zxv_number((double)i)));
-    perm_rec(pool, n, r, used, cur, depth + 1, out);
-    used[i] = 0;
   }
+  return make_iterator("product", product_next,
+                       zx_props("pools", pools, "at", empty ? zx_null() : at));
 }
 
-static zx_value it_permutations(zx_value ctx, zx_value args) {
-  (void)ctx;
-  zx_value kw;
-  size_t argc = py_split_args(args, &kw);
-  zx_value pool = py_to_array(py_require_arg(args, argc, 0, kw, "iterable"));
-  size_t n = (size_t)zxv_length(pool);
-  zx_value rv = py_arg(args, argc, 1, kw, "r", zxv_null());
-  size_t r = py_absent(rv) ? n : (size_t)zxv_as_number(rv);
-  zx_value out = zxv_array();
-  if (r > n) {
-    return out;
+/* The row of positions AT in one pool. */
+static Value chosen(Value pool, Value at, int size) {
+  Value row = zx_array();
+  for (int i = 0; i < size; i++) {
+    zxv_append(row, zx_get(pool, zx_get(at, i)));
   }
-  int *used = (int *)calloc(n ? n : 1, sizeof(int));
-  perm_rec(pool, n, r, used, zxv_array(), 0, out);
-  free(used);
-  return out;
+  return give_tuple(row);
 }
 
-static void comb_rec(zx_value pool, size_t n, size_t r, size_t start, int with_rep,
-                     zx_value cur, size_t depth, zx_value out) {
-  if (depth == r) {
-    zx_value copy = zxv_array();
-    for (size_t i = 0; i < r; i++) {
-      zxv_set(copy, zxv_number((double)i), zxv_get(cur, zxv_number((double)i)));
-    }
-    zxv_set(out, zxv_number(zxv_length(out)), py_tuple_from_array(copy));
-    return;
+static Value combinations_next(Value state, Value args) {
+  (void)args;
+  Value pool = zx_get(state, "pool"), at = zx_get(state, "at");
+  if (py_absent(at)) {
+    return end();
   }
-  for (size_t i = start; i < n; i++) {
-    zxv_set(cur, zxv_number((double)depth), zxv_get(pool, zxv_number((double)i)));
-    comb_rec(pool, n, r, with_rep ? i : i + 1, with_rep, cur, depth + 1, out);
+  int size = (int)zx_length(at), again = zx_truth(zx_get(state, "again"));
+  double length = zx_length(pool);
+  Value result = chosen(pool, at, size);
+  int i = size - 1;
+  while (i >= 0 &&
+         zx_number(zx_get(at, i)) == length - 1 - (again ? 0 : size - 1 - i)) {
+    i--;
   }
+  if (i < 0) {
+    zx_set(state, "at", zx_null());
+    return result;
+  }
+  double next = zx_number(zx_get(at, i)) + 1;
+  for (; i < size; i++) {
+    zx_set(at, i, next);
+    next += again ? 0 : 1;
+  }
+  return result;
 }
 
-static zx_value it_combinations_impl(zx_value args, int with_rep) {
-  zx_value kw;
-  size_t argc = py_split_args(args, &kw);
-  zx_value pool = py_to_array(py_require_arg(args, argc, 0, kw, "iterable"));
-  int r = (int)zxv_as_number(py_require_arg(args, argc, 1, kw, "r"));
-  if (r < 0) {
+static Value combinations(const char *name, Value args, int again) {
+  Value kw;
+  size_t n = py_split_args(args, &kw);
+  Value pool = collect(py_require_arg(args, n, 0, kw, "iterable")), at = zx_array();
+  double size = index_argument(py_require_arg(args, n, 1, kw, "r"));
+  if (size < 0) {
     py_throw("ValueError", "r must be non-negative");
   }
-  size_t n = (size_t)zxv_length(pool);
-  zx_value out = zxv_array();
-  if (!with_rep && (size_t)r > n) {
-    return out;
+  int none = again ? !zx_length(pool) && size > 0 : size > zx_length(pool);
+  for (double i = 0; i < size && !none; i++) {
+    zxv_append(at, zx(again ? 0 : i));
   }
-  if (n == 0 && r > 0) {
-    return out;
-  }
-  comb_rec(pool, n, (size_t)r, 0, with_rep, zxv_array(), 0, out);
-  return out;
+  return make_iterator(
+      name, combinations_next,
+      zx_props("pool", pool, "at", none ? zx_null() : at, "again", zx_bool(again)));
 }
 
-static zx_value it_combinations(zx_value ctx, zx_value args) {
-  (void)ctx;
-  return it_combinations_impl(args, 0);
+static Value it_combinations(Value context, Value args) {
+  (void)context;
+  return combinations("combinations", args, 0);
 }
 
-static zx_value it_combinations_wr(zx_value ctx, zx_value args) {
-  (void)ctx;
-  return it_combinations_impl(args, 1);
+static Value it_combinations_with_replacement(Value context, Value args) {
+  (void)context;
+  return combinations("combinations_with_replacement", args, 1);
 }
 
-static zx_value it_pairwise(zx_value ctx, zx_value args) {
-  (void)ctx;
-  zx_value arr = py_to_array(zxv_get(args, zxv_number(0)));
-  size_t len = (size_t)zxv_length(arr);
-  zx_value out = zxv_array();
-  for (size_t i = 0; i + 1 < len; i++) {
-    zxv_set(out, zxv_number((double)i),
-            py_tuple_from_array(zxv_list(zxv_get(arr, zxv_number((double)i)),
-                                         zxv_get(arr, zxv_number((double)(i + 1))))));
+/* `at` is an order of the whole pool, `turns` the turns left at each place. */
+static Value permutations_next(Value state, Value args) {
+  (void)args;
+  Value pool = zx_get(state, "pool"), at = zx_get(state, "at"),
+        turns = zx_get(state, "turns");
+  if (py_absent(at)) {
+    return end();
   }
-  return out;
-}
-
-static zx_value it_batched(zx_value ctx, zx_value args) {
-  (void)ctx;
-  zx_value arr = py_to_array(zxv_get(args, zxv_number(0)));
-  int n = (int)zxv_as_number(zxv_get(args, zxv_number(1)));
-  if (n < 1) {
-    py_throw("ValueError", "n must be at least one");
-  }
-  size_t len = (size_t)zxv_length(arr), oidx = 0;
-  zx_value out = zxv_array();
-  for (size_t i = 0; i < len; i += (size_t)n) {
-    zx_value batch = zxv_array();
-    size_t bi = 0;
-    for (size_t j = i; j < len && j < i + (size_t)n; j++) {
-      zxv_set(batch, zxv_number((double)bi++), zxv_get(arr, zxv_number((double)j)));
+  int size = (int)zx_length(turns), length = (int)zx_length(at);
+  Value result = chosen(pool, at, size);
+  for (int i = size - 1; i >= 0; i--) {
+    double left = zx_number(zx_get(turns, i)) - 1;
+    if (left > 0) {
+      int other = length - (int)left;
+      Value swapped = zx_get(at, i);
+      zx_set(turns, i, left);
+      zx_set(at, i, zx_get(at, other));
+      zx_set(at, other, swapped);
+      return result;
     }
-    zxv_set(out, zxv_number((double)oidx++), py_tuple_from_array(batch));
+    Value first = zx_get(at, i);
+    for (int j = i; j + 1 < length; j++) {
+      zx_set(at, j, zx_get(at, j + 1));
+    }
+    zx_set(at, length - 1, first);
+    zx_set(turns, i, length - i);
   }
-  return out;
+  zx_set(state, "at", zx_null());
+  return result;
 }
 
-static zx_value it_groupby(zx_value ctx, zx_value args) {
-  (void)ctx;
-  zx_value kw;
+static Value it_permutations(Value context, Value args) {
+  (void)context;
+  Value kw;
   size_t n = py_split_args(args, &kw);
-  zx_value arr = py_to_array(py_require_arg(args, n, 0, kw, "iterable"));
-  zx_value key_fn = py_arg(args, n, 1, kw, "key", zxv_null());
-  size_t len = (size_t)zxv_length(arr), oidx = 0;
-  zx_value out = zxv_array();
-  if (len == 0) {
-    return out;
+  Value pool = collect(py_require_arg(args, n, 0, kw, "iterable"));
+  Value wanted = py_arg(args, n, 1, kw, "r", zx_null()), at = zx_array(),
+        turns = zx_array();
+  double length = zx_length(pool);
+  double size = py_absent(wanted) ? length : index_argument(wanted);
+  if (size < 0) {
+    py_throw("ValueError", "r must be non-negative");
   }
-  zx_value cur_key = zxv_undefined();
-  zx_value cur_grp = zxv_undefined();
-  for (size_t i = 0; i < len; i++) {
-    zx_value item = zxv_get(arr, zxv_number((double)i));
-    zx_value k = py_absent(key_fn) ? item : zxv_call1(key_fn, item);
-    if (i == 0 || !py_equal(k, cur_key)) {
-      cur_key = k;
-      cur_grp = zxv_array();
-      zxv_set(out, zxv_number((double)oidx++),
-              py_tuple_from_array(zxv_list(cur_key, cur_grp)));
-    }
-    zxv_set(cur_grp, zxv_number(zxv_length(cur_grp)), item);
+  for (double i = 0; i < length; i++) {
+    zxv_append(at, zx(i));
   }
-  return out;
+  for (double i = 0; i < size && size <= length; i++) {
+    zxv_append(turns, zx(length - i));
+  }
+  return make_iterator(
+      "permutations", permutations_next,
+      zx_props("pool", pool, "at", size > length ? zx_null() : at, "turns", turns));
 }
 
-/* Each reader owns its position. Drop the consumed prefix as soon as the
+/* --- tee ---
+ * Each reader owns its position. Drop the consumed prefix as soon as the
  * slowest reader advances, so unbounded sources need only the lag in memory. */
+
 static Value tee_next(Value reader, Value args) {
   (void)args;
-  Value shared = zx_get(reader, "shared"), source = zx_get(shared, "source"),
-        queue = zx_get(shared, "queue"), positions = zx_get(shared, "positions");
+  Value shared = zx_get(reader, "shared"), queue = zx_get(shared, "queue"),
+        positions = zx_get(shared, "positions");
   int id = (int)zx_number(zx_get(reader, "id"));
   double first = zx_number(zx_get(shared, "base"));
   double pos = zx_number(zx_get(positions, id));
   if (pos >= first + zx_length(queue)) {
     Value item;
-    if (zx_truth(zx_get(shared, "lazy"))) {
-      Value next = zx_method(source, "next");
-      if (zx_truth(zx_get(next, "done"))) {
-        return next;
-      }
-      item = zx_get(next, "value");
-    } else {
-      if (pos >= zx_length(source)) {
-        return zx_props("done", zx_bool(1));
-      }
-      item = zx_get(source, pos);
+    if (!take(zx_get(shared, "source"), &item)) {
+      return end();
     }
     zxv_append(queue, item);
   }
@@ -515,50 +782,99 @@ static Value tee_next(Value reader, Value args) {
     zxv_splice(queue, 0, low - first, zx_undefined());
     zx_set(shared, "base", low);
   }
-  return zx_props("done", zx_bool(0), "value", value);
+  return give(value);
 }
 
-static Value it_tee(Value ctx, Value args) {
-  (void)ctx;
-  Value source = zx_get(args, 0), positions = zx_array(), out = zx_array();
-  int n = zx_length(args) > 1 ? (int)zx_number(zx_get(args, 1)) : 2;
+static Value it_tee(Value context, Value args) {
+  (void)context;
+  Value positions = zx_array(), out = zx_array();
+  double n = zx_length(args) > 1 ? index_argument(zx_get(args, 1)) : 2;
   if (n < 0) {
     py_throw("ValueError", "n must be >= 0");
   }
-  int lazy = zx_equal(zxv_typeof(zx_get(source, "next")), "function");
-  Value shared =
-      zx_props("source", lazy ? source : py_to_array(source), "lazy", zx_bool(lazy),
-               "queue", zx_array(), "positions", positions, "base", 0);
+  Value shared = zx_props("source", open_source(zx_get(args, 0)), "queue", zx_array(),
+                          "positions", positions, "base", 0);
   for (int i = 0; i < n; i++) {
     zx_set(positions, i, 0);
-    zx_set(out, i, make_lazy_iter(tee_next, zx_props("shared", shared, "id", i)));
+    zx_set(out, i,
+           make_iterator("_tee", tee_next, zx_props("shared", shared, "id", i)));
   }
   return py_tuple_from_array(out);
 }
 
+/* --- exports --- */
+
+/* Other languages get the items of a finite iterator as an array, and the items of
+ * each group of groupby too. */
+static Value listed(Value make, Value args) {
+  return collect(zxv_call(make, args));
+}
+
+static Value listed_groups(Value make, Value args) {
+  Value it = zxv_call(make, args), groups = zx_array(), item;
+  while (take(it, &item)) {
+    zx_set(item, 1, collect(zx_get(item, 1)));
+    zxv_append(groups, item);
+  }
+  return groups;
+}
+
+/* The functions of Python, which adds by PLUS. */
+static Value python(Value context, Value args) {
+  (void)context;
+  Value result = zx_object(), plus = zx_get(args, 0);
+  zx_set(result, "tee", zxv_bind(it_tee, zx_undefined()));
+  zx_set(result, "chain", zxv_bind(it_chain, zx_undefined()));
+  zx_set(result, "count", zxv_bind(it_count, plus));
+  zx_set(result, "cycle", zxv_bind(it_cycle, zx_undefined()));
+  zx_set(result, "repeat", zxv_bind(it_repeat, zx_undefined()));
+  zx_set(result, "islice", zxv_bind(it_islice, zx_undefined()));
+  zx_set(result, "accumulate", zxv_bind(it_accumulate, plus));
+  zx_set(result, "compress", zxv_bind(it_compress, zx_undefined()));
+  zx_set(result, "dropwhile", zxv_bind(it_dropwhile, zx_undefined()));
+  zx_set(result, "takewhile", zxv_bind(it_takewhile, zx_undefined()));
+  zx_set(result, "filterfalse", zxv_bind(it_filterfalse, zx_undefined()));
+  zx_set(result, "starmap", zxv_bind(it_starmap, zx_undefined()));
+  zx_set(result, "zip_longest", zxv_bind(it_zip_longest, zx_undefined()));
+  zx_set(result, "product", zxv_bind(it_product, zx_undefined()));
+  zx_set(result, "permutations", zxv_bind(it_permutations, zx_undefined()));
+  zx_set(result, "combinations", zxv_bind(it_combinations, zx_undefined()));
+  zx_set(result, "combinations_with_replacement",
+         zxv_bind(it_combinations_with_replacement, zx_undefined()));
+  zx_set(result, "pairwise", zxv_bind(it_pairwise, zx_undefined()));
+  zx_set(result, "batched", zxv_bind(it_batched, zx_undefined()));
+  zx_set(result, "groupby", zxv_bind(it_groupby, zx_undefined()));
+  zx_set(zx_get(result, "chain"), "from_iterable",
+         zxv_bind(it_chain_from_iterable, zx_undefined()));
+  return result;
+}
+
+static Value finite(Value (*make)(Value, Value)) {
+  return zxv_bind(listed, zxv_bind(make, zx_undefined()));
+}
+
 static void zx_module_init(void) {
+  Value chain = finite(it_chain);
+  zx_set(chain, "from_iterable", finite(it_chain_from_iterable));
+  zxv_export("chain", chain);
   zxv_export("tee", zxv_bind(it_tee, zx_undefined()));
-  zx_value chain_fn = zxv_bind(it_chain, zxv_undefined());
-  zxv_set(chain_fn, zxv_string("from_iterable"),
-          zxv_bind(it_chain_from_iterable, zxv_undefined()));
-  zxv_export("chain", chain_fn);
-  zxv_export("count", zxv_bind(it_count, zxv_undefined()));
-  zxv_export("cycle", zxv_bind(it_cycle, zxv_undefined()));
-  zxv_export("repeat", zxv_bind(it_repeat, zxv_undefined()));
-  zxv_export("islice", zxv_bind(it_islice, zxv_undefined()));
-  zxv_export("accumulate", zxv_bind(it_accumulate, zxv_undefined()));
-  zxv_export("compress", zxv_bind(it_compress, zxv_undefined()));
-  zxv_export("dropwhile", zxv_bind(it_dropwhile, zxv_undefined()));
-  zxv_export("takewhile", zxv_bind(it_takewhile, zxv_undefined()));
-  zxv_export("filterfalse", zxv_bind(it_filterfalse, zxv_undefined()));
-  zxv_export("starmap", zxv_bind(it_starmap, zxv_undefined()));
-  zxv_export("zip_longest", zxv_bind(it_zip_longest, zxv_undefined()));
-  zxv_export("product", zxv_bind(it_product, zxv_undefined()));
-  zxv_export("permutations", zxv_bind(it_permutations, zxv_undefined()));
-  zxv_export("combinations", zxv_bind(it_combinations, zxv_undefined()));
-  zxv_export("combinations_with_replacement",
-             zxv_bind(it_combinations_wr, zxv_undefined()));
-  zxv_export("pairwise", zxv_bind(it_pairwise, zxv_undefined()));
-  zxv_export("batched", zxv_bind(it_batched, zxv_undefined()));
-  zxv_export("groupby", zxv_bind(it_groupby, zxv_undefined()));
+  zxv_export("count", zxv_bind(it_count, zx_undefined()));
+  zxv_export("cycle", zxv_bind(it_cycle, zx_undefined()));
+  zxv_export("repeat", zxv_bind(it_repeat, zx_undefined()));
+  zxv_export("islice", finite(it_islice));
+  zxv_export("accumulate", finite(it_accumulate));
+  zxv_export("compress", finite(it_compress));
+  zxv_export("dropwhile", finite(it_dropwhile));
+  zxv_export("takewhile", finite(it_takewhile));
+  zxv_export("filterfalse", finite(it_filterfalse));
+  zxv_export("starmap", finite(it_starmap));
+  zxv_export("zip_longest", finite(it_zip_longest));
+  zxv_export("product", finite(it_product));
+  zxv_export("permutations", finite(it_permutations));
+  zxv_export("combinations", finite(it_combinations));
+  zxv_export("combinations_with_replacement", finite(it_combinations_with_replacement));
+  zxv_export("pairwise", finite(it_pairwise));
+  zxv_export("batched", finite(it_batched));
+  zxv_export("groupby", zxv_bind(listed_groups, zxv_bind(it_groupby, zx_undefined())));
+  zxv_export("_python", zxv_bind(python, zx_undefined()));
 }
