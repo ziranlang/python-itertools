@@ -302,7 +302,9 @@ static Value get_cached(Value self, Value args) {
     py_throw("TypeError",
              "Cannot use cached_property instance without calling __set_name__ on it");
   }
-  Value result = zxv_get(instance, name);
+  /* A class of Python reads this again only while the instance has no value. */
+  Value result = zxv_index(zxv_keys(instance), name, 0) < 0 ? zx_undefined()
+                                                            : zxv_get(instance, name);
   if (zx_equal(result, zx_undefined())) {
     result = zx_call(zx_get(self, "func"), instance);
     zxv_set(instance, name, result);

@@ -34,6 +34,11 @@ static Value open_source(Value value) {
   return zx_props("list", py_to_array(value), "at", 0);
 }
 
+static Value call_next(Value source, Value args) {
+  (void)args;
+  return zx_method(source, "__next__");
+}
+
 /* The next item in *ITEM, or 0 at the end. */
 static int take(Value source, Value *item) {
   Value list = zx_get(source, "list");
@@ -47,7 +52,7 @@ static int take(Value source, Value *item) {
     return 1;
   }
   if (has_method(source, "__next__")) {
-    Value outcome = zxv_protect(zx_get(source, "__next__"));
+    Value outcome = zxv_protect(zxv_bind(call_next, source));
     *item = zx_get(outcome, 1);
     if (zx_truth(zx_get(outcome, 0))) {
       return 1;
