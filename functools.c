@@ -155,17 +155,41 @@ static zx_value fn_cache(zx_value ctx, zx_value args) {
   return lru_decorate(zxv_number(-1), args);
 }
 
-static zx_value cmp_key_lt(zx_value self, zx_value args) {
+static double cmp_key_order(zx_value self, zx_value args) {
   zx_value other = zxv_get(args, zxv_number(0));
-  return zxv_boolean(zxv_as_number(zxv_call2(zxv_get(self, zxv_string("_cmp")),
-                                             zxv_get(self, zxv_string("obj")),
-                                             zxv_get(other, zxv_string("obj")))) < 0);
+  return zxv_as_number(zxv_call2(zxv_get(self, zxv_string("_cmp")),
+                                 zxv_get(self, zxv_string("obj")),
+                                 zxv_get(other, zxv_string("obj"))));
+}
+
+static zx_value cmp_key_lt(zx_value self, zx_value args) {
+  return zxv_boolean(cmp_key_order(self, args) < 0);
+}
+
+static zx_value cmp_key_le(zx_value self, zx_value args) {
+  return zxv_boolean(cmp_key_order(self, args) <= 0);
+}
+
+static zx_value cmp_key_gt(zx_value self, zx_value args) {
+  return zxv_boolean(cmp_key_order(self, args) > 0);
+}
+
+static zx_value cmp_key_ge(zx_value self, zx_value args) {
+  return zxv_boolean(cmp_key_order(self, args) >= 0);
+}
+
+static zx_value cmp_key_eq(zx_value self, zx_value args) {
+  return zxv_boolean(cmp_key_order(self, args) == 0);
 }
 
 static zx_value cmp_key_wrap(zx_value cmp_fn, zx_value args) {
   zx_value obj = zxv_get(args, zxv_number(0));
   zx_value k = zxv_record("obj", obj, "_cmp", cmp_fn);
   zxv_set(k, zxv_string("__lt__"), zxv_bind(cmp_key_lt, k));
+  zxv_set(k, zxv_string("__le__"), zxv_bind(cmp_key_le, k));
+  zxv_set(k, zxv_string("__gt__"), zxv_bind(cmp_key_gt, k));
+  zxv_set(k, zxv_string("__ge__"), zxv_bind(cmp_key_ge, k));
+  zxv_set(k, zxv_string("__eq__"), zxv_bind(cmp_key_eq, k));
   return k;
 }
 
