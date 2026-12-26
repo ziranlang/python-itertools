@@ -4,6 +4,17 @@
 static Value cache_clear(Value st, Value args);
 static Value cache_info(Value st, Value args);
 
+static void copy_keywords(Value target, Value source) {
+  if (py_absent(source)) {
+    return;
+  }
+  Value keys = zxv_keys(source);
+  for (int i = 0; i < zx_length(keys); i++) {
+    Value key = zx_get(keys, i);
+    zx_set(target, key, zx_get(source, key));
+  }
+}
+
 static zx_value partial_invoke(zx_value state, zx_value args) {
   zx_value fn = zxv_get(state, zxv_string("fn"));
   zx_value fixed = zxv_get(state, zxv_string("args"));
@@ -18,22 +29,10 @@ static zx_value partial_invoke(zx_value state, zx_value args) {
   for (size_t i = 0; i < cn; i++) {
     zxv_set(combined, zxv_number((double)idx++), zxv_get(args, zxv_number((double)i)));
   }
-  if (!py_absent(fixed_kw) || !py_absent(call_kw)) {
-    zx_value merged = zxv_object();
-    if (!py_absent(fixed_kw)) {
-      zx_value fk = zxv_keys(fixed_kw);
-      for (size_t i = 0; i < (size_t)zxv_length(fk); i++) {
-        zx_value k = zxv_get(fk, zxv_number((double)i));
-        zxv_set(merged, k, zxv_get(fixed_kw, k));
-      }
-    }
-    if (!py_absent(call_kw)) {
-      zx_value ck = zxv_keys(call_kw);
-      for (size_t i = 0; i < (size_t)zxv_length(ck); i++) {
-        zx_value k = zxv_get(ck, zxv_number((double)i));
-        zxv_set(merged, k, zxv_get(call_kw, k));
-      }
-    }
+  if (zx_length(zxv_keys(fixed_kw)) || !py_absent(call_kw)) {
+    Value merged = zx_object();
+    copy_keywords(merged, fixed_kw);
+    copy_keywords(merged, call_kw);
     zxv_set(combined, zxv_number((double)idx), zxv_record("$keywords", merged));
   }
   return zxv_call(fn, combined);
@@ -51,7 +50,17 @@ static zx_value fn_partial(zx_value ctx, zx_value args) {
   for (size_t i = 1; i < n; i++) {
     zxv_set(fixed, zxv_number((double)(i - 1)), zxv_get(args, zxv_number((double)i)));
   }
-  return zxv_bind(partial_invoke, zxv_record("fn", fn, "args", fixed, "kw", kw));
+  // Keep a private copy of the caller's keywords. Mutating partial.keywords
+  // changes subsequent calls, but a call-time override never changes it.
+  Value keywords = zx_object();
+  copy_keywords(keywords, kw);
+  py_tuple_from_array(fixed);
+  Value result =
+      zxv_bind(partial_invoke, zxv_record("fn", fn, "args", fixed, "kw", keywords));
+  zx_set(result, "func", fn);
+  zx_set(result, "args", fixed);
+  zx_set(result, "keywords", keywords);
+  return result;
 }
 
 static zx_value fn_reduce(zx_value ctx, zx_value args) {
