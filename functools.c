@@ -88,16 +88,46 @@ static zx_value fn_reduce(zx_value ctx, zx_value args) {
 }
 
 /* The arguments of a call as one key. Keyword arguments follow a marker. */
-static Value call_key(Value args) {
+static Value fn_update_wrapper(Value ctx, Value args);
+
+static Value cache_type(Value value) {
+  if (py_is_float(value)) {
+    return zx("float");
+  }
+  Value type = py_absent(value) ? zx_undefined() : zx_get(value, "$type");
+  return py_absent(type) ? py_type_name(value) : type;
+}
+
+/* CPython uses an exact int or string directly for untyped unary calls.
+ * In composite keys the positional count separates keywords without a
+ * sentinel that could collide with a caller's own argument. Preserve the
+ * keyword order and, for typed caches, the immediate argument types. */
+static Value call_key(Value args, int typed) {
   Value keywords;
   size_t count = py_split_args(args, &keywords);
-  Value key = zxv_range(args, 0, count);
-  if (!py_absent(keywords)) {
-    zxv_append(key, zx("\1keywords"));
-    Value names = zxv_keys(keywords);
+  Value names = py_absent(keywords) ? zx_array() : zxv_keys(keywords);
+  if (!typed && count == 1 && !zx_length(names)) {
+    Value first = zx_get(args, 0);
+    if (zxv_is_string(first) || (zxv_is_number(first) && !py_is_float(first)) ||
+        py_is_bigint(first)) {
+      return first;
+    }
+  }
+  Value key = zx_list(count);
+  for (size_t i = 0; i < count; i++) {
+    zxv_append(key, zx_get(args, i));
+  }
+  for (int i = 0; i < zx_length(names); i++) {
+    Value name = zx_get(names, i);
+    zxv_append(key, name);
+    zxv_append(key, zx_get(keywords, name));
+  }
+  if (typed) {
+    for (size_t i = 0; i < count; i++) {
+      zxv_append(key, cache_type(zx_get(args, i)));
+    }
     for (int i = 0; i < zx_length(names); i++) {
-      zxv_append(key, zx_get(names, i));
-      zxv_append(key, zx_get(keywords, zx_get(names, i)));
+      zxv_append(key, cache_type(zx_get(keywords, zx_get(names, i))));
     }
   }
   return py_tuple_from_array(key);
@@ -105,8 +135,12 @@ static Value call_key(Value args) {
 
 static zx_value lru_call(zx_value state, zx_value args) {
   zx_value fn = zxv_get(state, zxv_string("fn"));
-  int maxsize = (int)zxv_as_number(zxv_get(state, zxv_string("maxsize")));
-  zx_value key = call_key(args);
+  double maxsize = zxv_as_number(zxv_get(state, zxv_string("maxsize")));
+  if (!maxsize) {
+    zx_set(state, "misses", zx_number(zx_get(state, "misses")) + 1);
+    return zxv_call(fn, args);
+  }
+  zx_value key = call_key(args, zx_truth(zx_get(state, "typed")));
   int at = py_store_find(state, key);
   if (at >= 0) {
     zxv_set(state, zxv_string("hits"),
@@ -124,7 +158,7 @@ static zx_value lru_call(zx_value state, zx_value args) {
           zxv_number(zxv_as_number(zxv_get(state, zxv_string("misses"))) + 1));
   zx_value res = zxv_call(fn, args);
   /* The function may have called itself with the same arguments. */
-  if (maxsize != 0 && py_store_find(state, key) < 0) {
+  if (py_store_find(state, key) < 0) {
     if (maxsize > 0 && (int)zx_length(zx_get(state, "_keys")) >= maxsize) {
       py_store_remove(state, 0);
     }
@@ -133,35 +167,67 @@ static zx_value lru_call(zx_value state, zx_value args) {
   return res;
 }
 
-static zx_value lru_decorate(zx_value max_v, zx_value args) {
-  zx_value fn = zxv_get(args, zxv_number(0));
-  zx_value st = zxv_record("fn", fn, "maxsize", max_v, "_keys", zxv_array(), "_vals",
-                           zxv_array(), "hits", zxv_number(0), "misses", zxv_number(0));
+static Value cache_parameters(Value state, Value args) {
+  (void)args;
+  Value max = zx_get(state, "maxsize");
+  return zxv_new_map(zx_list(zx_list("maxsize", zx_number(max) < 0 ? zx_null() : max),
+                             zx_list("typed", zx_get(state, "typed"))));
+}
+
+static Value lru_decorate(Value options, Value args) {
+  Value fn = zx_get(args, 0);
+  if (!zx_equal(zxv_typeof(fn), "function")) {
+    py_throw("TypeError", "the first argument must be callable");
+  }
+  Value st =
+      zx_props("fn", fn, "maxsize", zx_get(options, 0), "typed", zx_get(options, 1),
+               "_keys", zx_array(), "_vals", zx_array(), "hits", 0, "misses", 0);
   Value wrapped = zxv_bind(lru_call, st);
   zx_set(wrapped, "cache_info", zxv_bind(cache_info, st));
   zx_set(wrapped, "cache_clear", zxv_bind(cache_clear, st));
-  zx_set(wrapped, "__wrapped__", fn);
-  return wrapped;
+  zx_set(wrapped, "cache_parameters", zxv_bind(cache_parameters, st));
+  return fn_update_wrapper(zx_null(), zx_list(wrapped, fn));
 }
 
-static zx_value fn_lru_cache(zx_value ctx, zx_value args) {
+static Value fn_lru_cache(Value ctx, Value args) {
   (void)ctx;
-  zx_value kw;
+  Value kw;
   size_t n = py_split_args(args, &kw);
-  if (n == 1 &&
-      zxv_equal(zxv_typeof(zxv_get(args, zxv_number(0))), zxv_string("function"))) {
-    return lru_decorate(zxv_number(128), args);
+  const char *names[] = {"maxsize", "typed"};
+  py_validate_keywords(kw, n, names, 2);
+  if (n > 2) {
+    py_throw_val("TypeError",
+                 zx_join("lru_cache() takes from 0 to 2 positional arguments but ",
+                         py_digits(n), " were given"));
   }
-  zx_value max_v = py_arg(args, n, 0, kw, "maxsize", zxv_number(128));
-  if (py_absent(max_v)) {
-    max_v = zxv_number(-1);
+  Value max = py_arg(args, n, 0, kw, "maxsize", zx(128));
+  Value typed = py_arg(args, n, 1, kw, "typed", zx_bool(0));
+  if (zx_equal(zxv_typeof(max), "function") && zx_equal(zxv_typeof(typed), "boolean")) {
+    return lru_decorate(zx_list(128, typed), zx_list(max));
   }
-  return zxv_bind(lru_decorate, max_v);
+  if (py_absent(max)) {
+    max = zx(-1);
+  } else if (!py_is_real(max) || py_is_float(max)) {
+    py_throw("TypeError",
+             "Expected first argument to be an integer, a callable, or None");
+  } else if (zx_number(max) < 0) {
+    max = zx(0);
+  }
+  return zxv_bind(lru_decorate, zx_list(max, typed));
 }
 
-static zx_value fn_cache(zx_value ctx, zx_value args) {
+static Value fn_cache(Value ctx, Value args) {
   (void)ctx;
-  return lru_decorate(zxv_number(-1), args);
+  Value kw;
+  size_t n = py_split_args(args, &kw);
+  const char *names[] = {"user_function"};
+  py_validate_keywords(kw, n, names, 1);
+  if (n > 1) {
+    py_throw_val("TypeError", zx_join("cache() takes 1 positional argument but ",
+                                      py_digits(n), " were given"));
+  }
+  Value fn = py_require_arg(args, n, 0, kw, "user_function");
+  return lru_decorate(zx_list(-1, zx_bool(0)), zx_list(fn));
 }
 
 static double cmp_key_order(zx_value self, zx_value args) {
